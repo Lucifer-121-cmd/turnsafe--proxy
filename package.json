@@ -1,0 +1,36 @@
+{
+  "name": "turnsafe-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Loopback-first OpenAI-compatible proxy with session rotation and safe older-turn folding",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git@github.com:Lucifer-121-cmd/turnsafe--proxy.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Lucifer-121-cmd/turnsafe--proxy/issues"
+  },
+  "keywords": [
+    "openai-compatible",
+    "proxy",
+    "responses-api",
+    "session-rotation",
+    "context-compaction",
+    "local-first"
+  ],
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.18"
+  },
+  "scripts": {
+    "start": "node src/proxy.cjs",
+    "gate": "node src/bundle-gate.cjs",
+    "verify": "node scripts/verify-deployment.cjs",
+    "policy": "node scripts/generate-route-policy.cjs",
+    "live": "node scripts/live-provider-test.cjs",
+    "turnlimit": "node scripts/turn-limit-test.cjs",
+    "test": "node --test test/*.test.cjs",
+    "check": "node --check src/config.cjs && node --check src/session-adapter.cjs && node --check src/proxy.cjs && node --check src/admin-gate.cjs && node --check src/bundle-gate.cjs && node --check scripts/verify-deployment.cjs && node --check scripts/live-provider-test.cjs && node --check scripts/turn-limit-test.cjs && node --check scripts/generate-route-policy.cjs"
+  }
+}

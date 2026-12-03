@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+
+# Runtime state written by the proxy
+session-state.json
+*.sqlite
+*.sqlite-*
+*.db
+*.db-journal
+*.db-wal
+
+# Certificates and keys generated for local testing
+policy.json
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Coverage and build output
+coverage/
+dist/
+build/
+*.tgz

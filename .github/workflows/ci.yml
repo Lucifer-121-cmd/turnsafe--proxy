@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (node ${{ matrix.node }} / ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['20.18', '22', '24']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check
+        run: npm run check
+
+      - name: Unit and integration tests
+        run: npm test
+
+  secrets-and-hygiene:
+    name: repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fail on committed secrets
+        run: |
+          set -euo pipefail
+          if grep -rInE 'sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' \
+               --exclude-dir=.git --exclude-dir=node_modules .; then
+            echo "::error::Possible committed secret detected above."
+            exit 1
+          fi
+          echo "No secrets found."
+
+      - name: Fail on absolute local paths
+        run: |
+          set -euo pipefail
+          if grep -rInE '(/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\)' \
+               --include='*.cjs' --include='*.js' --include='*.json' --include='*.md' \
+               --exclude-dir=.git --exclude-dir=node_modules .; then
+            echo "::error::Absolute path detected. Use relative paths in committed files."
+            exit 1
+          fi
+          echo "No absolute paths found."
+
+      - name: Fail on committed generated data
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -E '(^|/)(node_modules|\.env|session-state\.json|.*\.(sqlite|key|pem|log))$'; then
+            echo "::error::Generated, private, or state files are tracked."
+            exit 1
+          fi
+          echo "No generated or private files tracked."
+
+      - name: Default listener is loopback only
+        run: |
+          set -euo pipefail
+          TURNSAFE_API_KEY="$(openssl rand -hex 24)" \
+          TURNSAFE_UPSTREAM_API_KEY="test-key" \
+          TURNSAFE_DATA_DIR="$RUNNER_TEMP/ts" \
+          TURNSAFE_PORT=28999 \
+          node src/proxy.cjs &
+          PID=$!
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:28999/health > /dev/null 2>&1; then break; fi
+            sleep 0.25
+          done
+          HEALTH=$(curl -fsS http://127.0.0.1:28999/health)
+          echo "health: $HEALTH"
+          test -n "$HEALTH"
+          LISTEN=$(ss -ltn 2>/dev/null | grep 28999 || true)
+          echo "listen: $LISTEN"
+          if echo "$LISTEN" | grep -qE '(^|[^0-9])(0\.0\.0\.0|\*|\[::\]):28999'; then
+            echo "::error::Proxy is listening on a non-loopback address."
+            kill "$PID" || true
+            exit 1
+          fi
+          kill "$PID" || true
+          echo "Bound to loopback only."
