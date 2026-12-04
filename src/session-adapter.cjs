@@ -275,6 +275,18 @@ function convertItemToUser(item, responsesInput) {
       const text = toolCallText({ ...item.function_call, id: item.function_call.id });
       if (text) push(text);
     }
+    // Metadata and annotations are not representable on a user message; keep
+    // them as text so trace ids, citations, and provider hints survive.
+    if (Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (part && Array.isArray(part.annotations) && part.annotations.length) {
+          try { push(`[earlier annotations]\n${JSON.stringify(part.annotations)}`); } catch { /* ignore */ }
+        }
+      }
+    }
+    if (item.metadata && typeof item.metadata === 'object' && Object.keys(item.metadata).length) {
+      try { push(`[earlier metadata]\n${JSON.stringify(item.metadata)}`); } catch { /* ignore */ }
+    }
     return out.length ? { responsesInput, parts: out } : null;
   }
 
@@ -321,7 +333,15 @@ function convertItemToUser(item, responsesInput) {
     return { responsesInput, parts: out };
   }
 
-  // User messages never need conversion; callers keep them untouched.
+  // Anything else (a provider item type newer than this code): serialize the
+  // whole item so its fields survive instead of being silently dropped.
+  try {
+    const serialized = JSON.stringify(item);
+    if (serialized && serialized !== '{}') {
+      const kind = safeLabel(item.type || item.role, 'item');
+      return { responsesInput, parts: [textPart(`[earlier ${kind} — preserved as JSON]\n${serialized}`, responsesInput)] };
+    }
+  } catch { /* unserializable */ }
   return null;
 }
 

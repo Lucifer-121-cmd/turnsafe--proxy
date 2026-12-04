@@ -310,6 +310,35 @@ test('keeps reasoning summaries from folded turns', () => {
   assert.ok(text.includes('[earlier reasoning summary]'));
 });
 
+test('preserves unknown item types instead of dropping them', () => {
+  const input = [
+    { type: 'brand_new_type', foo: 'UNKNOWN_FIELD_VALUE' },
+    { role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+  ];
+  for (let i = 0; i < 30; i++) {
+    input.push({ role: 'user', content: [{ type: 'input_text', text: `u${i}` }] });
+    input.push({ role: 'assistant', content: [{ type: 'output_text', text: `a${i}` }] });
+  }
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  assert.ok(JSON.stringify(result.body.input).includes('UNKNOWN_FIELD_VALUE'),
+    'a forward-compatible item type must not be silently dropped');
+});
+
+test('preserves message metadata and annotations as text', () => {
+  const input = [
+    { role: 'assistant', content: [{ type: 'output_text', text: 'hi', annotations: [{ url: 'https://cite.example' }] }], metadata: { trace_id: 'TRACE_ABC' } },
+    { role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+  ];
+  for (let i = 0; i < 30; i++) {
+    input.push({ role: 'user', content: [{ type: 'input_text', text: `u${i}` }] });
+    input.push({ role: 'assistant', content: [{ type: 'output_text', text: `a${i}` }] });
+  }
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  const text = JSON.stringify(result.body.input);
+  assert.ok(text.includes('TRACE_ABC'), 'metadata preserved');
+  assert.ok(text.includes('cite.example'), 'annotations preserved');
+});
+
 test('compact style still merges into one archive message', () => {
   const result = foldExcessModelTurns({ input: conversations(200) }, 80, 70, 'compact');
   assert.ok(result.folded > 0);
