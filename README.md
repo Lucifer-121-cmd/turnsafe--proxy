@@ -123,15 +123,42 @@ TurnSafe listens on `http://127.0.0.1:20128`. Point your client's **OpenAI-compa
 
 ### cc-switch (Claude Code)
 
-If you use [cc-switch](https://github.com/zuoliangyu/cc-switch-web) to manage providers for Claude Code, TurnSafe slots in as one provider entry.
+If you use [cc-switch](https://github.com/zuoliangyu/cc-switch-web) to manage providers for Claude Code, TurnSafe slots in as **one provider entry**. It does not replace cc-switch and it does not sit in front of your other providers.
 
-**Verified chain:**
+#### TurnSafe covers one provider entry, not all of them
+
+TurnSafe is an **address**, not a global middleman:
+
+```text
+http://127.0.0.1:20128/v1
+```
+
+cc-switch decides which address Claude Code talks to. When that address is TurnSafe, traffic goes through it. When you switch to any other provider, TurnSafe is **never contacted** — it is not in the path at all.
+
+```text
+Switch to "Xingchi (TurnSafe)":
+
+  Claude Code ─▶ cc-switch ─▶ 127.0.0.1:20128 (TurnSafe) ─▶ Xingchi
+
+Switch to OpenAI / Anthropic / anything else:
+
+  Claude Code ─▶ cc-switch ─▶ api.openai.com      (TurnSafe not involved)
+```
+
+So adding TurnSafe **does not change** any provider that already works. Your existing entries keep working byte-for-byte. Only the one entry that points at `127.0.0.1:20128` gets turn-limit handling.
+
+Two consequences:
+
+- **TurnSafe must be running** when you use the Xingchi-through-TurnSafe entry. If it is stopped, that entry fails with "connection refused"; your other providers are unaffected.
+- **A direct Xingchi entry gets no protection.** If you already have one pointing straight at the provider, it hits the 100-turn cap normally. Either replace it with the TurnSafe entry, or keep both and use the direct one only for short sessions.
+
+#### Verified chain
 
 ```text
 Claude Code  ──Anthropic /v1/messages──▶  cc-switch  ──Responses /v1/responses──▶  TurnSafe  ──▶  provider
 ```
 
-cc-switch converts Anthropic format to the Responses API (its "Claude → Codex 路由" mode). TurnSafe receives plain Responses requests, which is exactly what it handles best — so **no extra configuration is needed on the TurnSafe side**.
+cc-switch converts Anthropic format to the Responses API (its "Claude → Codex 路由" / Claude → Codex routing mode). TurnSafe receives plain Responses requests, which is exactly what it handles best — so **no extra configuration is needed on the TurnSafe side**.
 
 This routing is not optional: many multi-provider gateways **reject Anthropic-format dispatch entirely**:
 
@@ -141,10 +168,17 @@ This routing is not optional: many multi-provider gateways **reject Anthropic-fo
 
 That 403 means Claude Code cannot reach such a provider directly. cc-switch does the conversion, and TurnSafe handles the turn limit.
 
-**Setup**
+#### Setup
 
-1. Start TurnSafe (see [Quick start](#quick-start)).
-2. In cc-switch, add a **new provider**:
+1. **Start TurnSafe once** and keep it running while you use that provider:
+
+   ```sh
+   export TURNSAFE_API_KEY="$(openssl rand -hex 24)"     # save this key
+   export TURNSAFE_UPSTREAM_API_KEY="your-xingchi-key"
+   npm start
+   ```
+
+2. **In cc-switch, add one new provider.** Do not edit your existing providers:
 
    | Field | Value |
    |---|---|
@@ -154,9 +188,23 @@ That 403 means Claude Code cannot reach such a provider directly. cc-switch does
    | Model | your Xingchi model, e.g. `gpt-6.1-sol` |
    | Routing / format | **Claude → Codex (Responses)** |
 
-3. Switch to that provider in cc-switch as usual. Other providers stay direct.
+3. **Switch between providers in cc-switch as you normally do.** Picking `Xingchi (TurnSafe)` routes through TurnSafe; picking anything else goes direct.
 
-**Verified with Claude-Code-shaped traffic** (system `instructions`, tool definitions, reasoning summaries, tool calls and tool outputs):
+#### Check it yourself
+
+```sh
+# 1. TurnSafe is alive
+curl -sS http://127.0.0.1:20128/health
+
+# 2. Stop TurnSafe (Ctrl-C), then switch cc-switch to another provider.
+#    Claude Code still works → TurnSafe was never in that path.
+```
+
+> **Routing-mode caveat.** Claude → Codex conversion must be active for the TurnSafe entry. If your cc-switch build applies it **per provider**, set it on that entry. If it applies it **globally**, confirm that turning it on does not affect your other providers — if it does, tell us in an issue and we'll document the workaround here.
+
+#### Verified with Claude-Code-shaped traffic
+
+System `instructions`, tool definitions, reasoning summaries, tool calls and tool outputs:
 
 | Tool turns in history | Provider turns | Result |
 |---:|---:|---|
@@ -165,7 +213,7 @@ That 403 means Claude Code cannot reach such a provider directly. cc-switch does
 | 200 | 400 | ✅ 200 |
 | streaming | — | ✅ SSE passthrough |
 
-TurnSafe approves the local key as `Authorization: Bearer …`, which is what cc-switch and Claude Code send, and forwards Claude Code's `user-agent` so the provider's client filter accepts the request.
+TurnSafe accepts the local key as `Authorization: Bearer …`, which is what cc-switch and Claude Code send, and forwards Claude Code's `user-agent` so the provider's client filter accepts the request.
 
 ### Codex CLI (direct, no conversion needed)
 
