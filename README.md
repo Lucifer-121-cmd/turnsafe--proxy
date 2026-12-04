@@ -625,6 +625,39 @@ bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL \
 
 ---
 
+## Measured behaviour (live provider, not estimates)
+
+Two experiments, run against the real API.
+
+### 1. A fact planted at turn 0 survives every fold
+
+One session, growing history, same planted constant each time:
+
+| Conversation size | Folding applied | Fact recalled |
+|---:|---|---|
+| 41 turns | none | ✅ yes |
+| 121 turns | 41 items → 80 native | ✅ yes |
+| 201 turns | 121 items → 80 native | ✅ yes |
+| 301 turns | 221 items → 80 native | ✅ yes |
+
+At **3×, 5× and 7.5×** the provider's cap, the fact from the very first message was still recalled exactly.
+
+### 2. Client-side compaction is permanent — the proxy cannot undo it
+
+Same conversation, but the original turns are replaced by a client summary before TurnSafe sees them:
+
+| Case | Recalled |
+|---|---|
+| History intact (151 turns), folded by TurnSafe | ✅ yes |
+| Client compacted first, summary **omits** the fact | ❌ **no** — model answered *"I don't have the constant in the available context."* |
+| Client compacted first, summary **retains** the fact | ✅ yes |
+
+**This is the practical answer:** TurnSafe preserves everything it is given. Whatever the *client's* compaction drops is already gone when the request arrives — no proxy can reconstruct it.
+
+### 3. Non-streaming currently fails on this provider
+
+Measured at one point in time: 5/5 non-streaming requests returned `400 upstream_error`, while 5/5 streaming requests returned 200. TurnSafe now retries transient `upstream_error` (default 2 attempts) and passes the stream through untouched, so streaming clients are unaffected. If non-streaming keeps failing, it is the provider's path, not the proxy.
+
 ## What this does not do
 
 - **It does not increase the real context window.** Folded turns become text inside one message; token cost still applies.
