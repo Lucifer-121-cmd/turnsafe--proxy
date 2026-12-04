@@ -341,7 +341,20 @@ All numeric values are range-checked at startup; an invalid value stops the proc
 
 **Start here:** `npm run doctor`
 
-It runs on an isolated instance and uses only `GET /v1/models`, so it never spends tokens. It checks your environment, then the whole chain, and tells you which layer failed.
+> Note the `run`: `npm doctor` is a **built-in npm command** that checks your npm installation, not TurnSafe. Use `npm run doctor`.
+
+It also checks **the proxy you actually have running** on your configured port — not just an isolated instance — so it catches the common case where a proxy was started before its environment variables existed.
+
+It uses only `GET /v1/models`, so it never spends tokens. It checks your environment, your running instance, and the whole chain, then tells you which layer failed.
+
+```text
+  ok    TURNSAFE_API_KEY: aca000a…f080 (len 48)
+  ok    provider key from TURNSAFE_UPSTREAM_API_KEY: sk-089f…d1ab (len 67)
+  ok    config valid — binds 127.0.0.1:20128, upstream https://api.xingchiapi.com
+  ok    your running proxy on 127.0.0.1:20128 accepts the current TURNSAFE_API_KEY
+  ok    provider accepted the provider key and returned the model list
+RESULT: PASS — the chain works.
+```
 
 ### Two different 401s — read the body to tell them apart
 
@@ -352,7 +365,24 @@ It runs on an isolated instance and uses only `GET /v1/models`, so it never spen
 
 The second one means the local key worked, the request reached the provider, and the provider rejected *its* key. TurnSafe is fine — restart the proxy with a correct `TURNSAFE_UPSTREAM_API_KEY`.
 
-### The `.bashrc` trap (most common cause of "Invalid local proxy key")
+### The running proxy has a stale key (most common cause of "Invalid local proxy key")
+
+TurnSafe reads its environment **once, at startup**. If you exported or edited `TURNSAFE_API_KEY` afterwards, the running process still holds the old value — and every client using the new value gets:
+
+```json
+{"error":{"message":"Invalid local proxy key"}}
+```
+
+`npm run doctor` detects exactly this:
+
+```text
+ FAIL   your running proxy REJECTS TURNSAFE_API_KEY — HTTP 401 Invalid local proxy key
+ info   That process was started with a different key. Stop it and run `npm start` in this shell.
+```
+
+Fix: stop the proxy (`Ctrl-C`), then `npm start` in the same shell that holds the variables.
+
+### The `.bashrc` trap (second most common cause)
 
 Never put a command substitution in `.bashrc`:
 

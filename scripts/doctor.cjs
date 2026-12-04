@@ -54,6 +54,46 @@ async function get(port, pathname, headers = {}) {
   return { status: response.status, text, parsed };
 }
 
+// Is something already listening on the configured port? If so it is the proxy
+// the user is really using — and it may have been started before the current
+// environment variables existed, which is the most common "Invalid API key".
+async function probeRunningInstance(config, localKey) {
+  const host = config.host === '::1' ? '[::1]' : config.host;
+  const base = `http://${host}:${config.port}`;
+
+  let health;
+  try {
+    const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(3000) });
+    health = { status: response.status, text: await response.text() };
+  } catch (error) {
+    if (error.name === 'TimeoutError' || error.cause?.code === 'ECONNREFUSED') {
+      return { listening: false };
+    }
+    return { listening: false, error: error.message };
+  }
+
+  let isTurnSafe = false;
+  try { isTurnSafe = JSON.parse(health.text)?.name === 'TurnSafe Proxy'; } catch {}
+
+  if (!isTurnSafe) {
+    return { listening: true, foreign: true, health };
+  }
+
+  let models;
+  try {
+    models = await get(config.port, '/v1/models', { authorization: `Bearer ${localKey}` });
+  } catch (error) {
+    return { listening: true, isTurnSafe: true, authError: error.message };
+  }
+
+  return {
+    listening: true,
+    isTurnSafe: true,
+    acceptsLocalKey: models.status !== 401 || !/Invalid local proxy key/.test(models.text),
+    models,
+  };
+}
+
 function describe(response) {
   const code = response.parsed?.code || response.parsed?.error?.code;
   const message = response.parsed?.message || response.parsed?.error?.message || response.text.slice(0, 120);
@@ -98,7 +138,26 @@ async function main() {
     process.exit(1);
   }
 
-  // ---- 3. Live check on an isolated instance --------------------------
+  // ---- 3. The instance you are actually using ------------------------
+  const running = await probeRunningInstance(config, rawLocal);
+  if (!running.listening) {
+    report(WARN, `nothing is listening on ${config.host}:${config.port} right now.`);
+    report(INFO, 'Start it with `npm start` in this same shell, then run this doctor again.');
+  } else if (running.foreign) {
+    report(BAD, `port ${config.port} is taken by something that is not TurnSafe.`);
+    report(INFO, 'Stop it, or set TURNSAFE_PORT to a free port.');
+  } else {
+    report(OK, `your running proxy on ${config.host}:${config.port} is TurnSafe`);
+    if (running.acceptsLocalKey) {
+      report(OK, `your running proxy accepts the current TURNSAFE_API_KEY — ${describe(running.models)}`);
+    } else {
+      report(BAD, `your running proxy REJECTS TURNSAFE_API_KEY — ${describe(running.models)}`);
+      report(INFO, 'That process was started with a different key. Stop it and run `npm start` in this shell.');
+      report(INFO, 'A client then fails with {"error":{"message":"Invalid local proxy key"}}.');
+    }
+  }
+
+  // ---- 4. Live check on an isolated instance --------------------------
   // Start a short-lived proxy on an ephemeral port (never the configured one)
   // so this works whether or not the real proxy is running.
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'turnsafe-doctor-'));
