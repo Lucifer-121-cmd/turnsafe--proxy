@@ -113,10 +113,20 @@ Every folded item becomes its own user-role message, in order, with a short attr
 
 Media is carried through rather than dropped: inline and remote images are preserved as image parts, and `file_id` references stay.
 
-**Only two things cannot survive** role conversion:
+### Not 100% — here is exactly what does not survive
 
-- **Opaque encrypted reasoning** — the provider rejects replaying it under a new role, so it is replaced with an explicit omission marker.
-- **Audio** — not replayable as user input.
+"Lossless" means **no content is discarded by truncation or summarization**. It does not mean byte-for-byte identity. Four things still change:
+
+| Loss | Why | Mitigation |
+|---|---|---|
+| **Encrypted reasoning payload** | The provider rejects replaying it under a new role | Replaced with an explicit omission marker |
+| **Audio inside an assistant message** | Not replayable as user input | Explicit omission marker |
+| **Role attribution** | Converted turns are user messages | Each carries an `[earlier assistant reply]` label |
+| **Structured field shape** | Messages become text parts | Content is preserved; the *form* is not (e.g. metadata becomes labelled text) |
+
+Everything else is preserved verbatim: assistant text, tool arguments, tool outputs, reasoning summaries, refusals, inline and remote images, `file_id` references, annotations, metadata, and item types this code has never seen (serialized as JSON).
+
+The practical test that matters: a fact stated 110 turns earlier is recalled exactly, and a tool output's contents come back verbatim — both verified live.
 
 `system` and `developer` messages are **never** converted and keep their exact position.
 
