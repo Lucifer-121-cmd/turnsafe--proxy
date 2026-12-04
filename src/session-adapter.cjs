@@ -355,17 +355,29 @@ class SessionAdapter {
 
   prepare(key) {
     const storeKey = sessionMapKey(this.identity, key);
-    if (!storeKey) return { tracked: false, originalKey: key || null, bodyKey: key || null, epoch: 0 };
+    if (!storeKey) {
+      return { tracked: false, originalKey: key || null, bodyKey: key || null, epoch: 0, count: 0, proactivelyRotated: false };
+    }
     let entry = this.sessions.get(storeKey);
     if (!entry) entry = { epoch: 0, count: 0, activeKey: key, updatedAt: Date.now() };
+    let proactivelyRotated = false;
     if (entry.count >= this.rotateAfter) {
       entry = { epoch: entry.epoch + 1, count: 0, activeKey: crypto.randomUUID(), updatedAt: Date.now() };
+      proactivelyRotated = true;
     }
     entry.count++;
     entry.updatedAt = Date.now();
     this.sessions.set(storeKey, entry);
     this.save();
-    return { tracked: true, storeKey, originalKey: key, bodyKey: entry.activeKey, epoch: entry.epoch, count: entry.count };
+    return {
+      tracked: true,
+      storeKey,
+      originalKey: key,
+      bodyKey: entry.activeKey,
+      epoch: entry.epoch,
+      count: entry.count,
+      proactivelyRotated,
+    };
   }
 
   rotate(ctx) {

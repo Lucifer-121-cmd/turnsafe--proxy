@@ -350,9 +350,10 @@ function createProxy(config = loadConfig()) {
       const originalKey = readRequestKey(originalBody, req.headers) || synthesizeSessionKey(originalBody);
       const sessionId = fingerprint(originalKey);
       let session = adapter.prepare(originalKey);
-      // prepare() rotates proactively once the request counter reaches the
-      // threshold; a changed active key with a non-zero epoch is that action.
-      if (session.tracked && session.epoch > 0 && session.bodyKey !== originalKey) {
+      // Only count a rotation when prepare() actually rotated on THIS request.
+      // (epoch > 0 stays true forever after the first rotation, so it cannot be
+      // used as the signal — that reported a rotation on every later request.)
+      if (session.proactivelyRotated) {
         stats.rotation(sessionId, {
           from: fingerprint(originalKey),
           to: fingerprint(session.bodyKey),

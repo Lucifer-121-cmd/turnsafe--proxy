@@ -83,6 +83,31 @@ test('session fingerprints are stable and do not leak the identifier', () => {
   assert.notEqual(a, fingerprint('other'));
 });
 
+test('rotation is counted only on the request that rotates, not on every later one', async (t) => {
+  // rotateAfter is 2 in this harness: request 3 rotates, requests 4-6 must not.
+  const { proxyPort } = await start(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+
+  for (let i = 0; i < 6; i++) {
+    await post(proxyPort, { model: 'm', prompt_cache_key: 'once', input: conversations(1) });
+  }
+
+  const body = await (await stats(proxyPort)).json();
+  const session = body.sessions[0];
+
+  assert.equal(session.requests, 6);
+  // Two rotations in six requests: after 2 (req 3) and after 4 (req 6 threshold).
+  assert.ok(session.rotations >= 1 && session.rotations <= 2,
+    `expected 1-2 real rotations across 6 requests, got ${session.rotations}`);
+  assert.ok(session.rotations < session.requests, 'rotations must not track every request');
+
+  const rotationEvents = body.recentEvents.filter((e) => e.action === 'rotate');
+  assert.ok(rotationEvents.length <= 2, `false rotation events: ${rotationEvents.length}`);
+});
+
 test('stats track turns, folds and rotations', async (t) => {
   const { proxyPort } = await start(t, (req, res) => {
     req.resume();
