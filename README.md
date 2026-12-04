@@ -339,8 +339,52 @@ All numeric values are range-checked at startup; an invalid value stops the proc
 
 ## Troubleshooting
 
+**Start here:** `npm run doctor`
+
+It runs on an isolated instance and uses only `GET /v1/models`, so it never spends tokens. It checks your environment, then the whole chain, and tells you which layer failed.
+
+### Two different 401s — read the body to tell them apart
+
+| Body you see | Who rejected it | What to fix |
+|---|---|---|
+| `{"error":{"message":"Invalid local proxy key"}}` | **TurnSafe** | The client's API key does not match `TURNSAFE_API_KEY` |
+| `{"code":"INVALID_API_KEY","message":"Invalid API key"}` | **Your provider** | `TURNSAFE_UPSTREAM_API_KEY` is wrong, or the running proxy has a stale value |
+
+The second one means the local key worked, the request reached the provider, and the provider rejected *its* key. TurnSafe is fine — restart the proxy with a correct `TURNSAFE_UPSTREAM_API_KEY`.
+
+### The `.bashrc` trap (most common cause of "Invalid local proxy key")
+
+Never put a command substitution in `.bashrc`:
+
+```sh
+# WRONG — generates a NEW key in every shell
+export TURNSAFE_API_KEY=$(openssl rand -hex 24)
+```
+
+Each new terminal gets a different value, so the key saved in your client stops matching the running proxy. Generate once, then paste the **literal** value:
+
+```sh
+openssl rand -hex 24        # run once, copy the output
+```
+
+```sh
+# RIGHT — the same literal value every time
+export TURNSAFE_API_KEY="6cd3960f3deed87ae102c128993b601c1129cdd85742f91f"
+```
+
+Verify what your shell actually has, and compare it against what your client is configured with:
+
+```sh
+echo "$TURNSAFE_API_KEY"
+```
+
+If you change an environment variable, **restart the proxy** — it reads its configuration once at startup.
+
 **`Invalid local proxy key` (401)**
-Your client is not sending `TURNSAFE_API_KEY`. Check the API key field in your client; TurnSafe accepts `Authorization: Bearer …`, `x-api-key`, or `x-turnsafe-key`.
+Your client is not sending the right `TURNSAFE_API_KEY`. Check the API key field in your client; TurnSafe accepts `Authorization: Bearer …`, `x-api-key`, or `x-turnsafe-key`. Confirm with `echo $TURNSAFE_API_KEY` in the shell that started the proxy.
+
+**`INVALID_API_KEY` (401) from the provider**
+The provider rejected `TURNSAFE_UPSTREAM_API_KEY`. Usually the proxy was started before the variable was exported, or a trailing space/quote got copied into it. Restart the shell, then the proxy. `npm run doctor` prints a masked version of the key it is using so you can spot a wrong one.
 
 **`client_not_allowed` (403) from the provider**
 Your client is not recognised as a coding client. See [Provider client filtering](#provider-client-filtering).
