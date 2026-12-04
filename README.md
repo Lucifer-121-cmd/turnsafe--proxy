@@ -7,6 +7,7 @@ A loopback-first OpenAI-compatible inference proxy that keeps long coding sessio
 - [Quick start](#quick-start)
 - [How it works](#how-it-works)
 - [Connect a client](#connect-a-client) — cc-switch/Claude Code, Codex, OpenAI-compatible
+- [Seeing what TurnSafe is doing](#seeing-what-turnsafe-is-doing) — logs and `/stats`
 - [Configuration](#configuration)
 - [Troubleshooting](#troubleshooting)
 - [Testing](#testing)
@@ -296,6 +297,7 @@ Set these as environment variables (or in `.env`, copied from `.env.example` —
 | `TURNSAFE_HOST` | `127.0.0.1` | Non-loopback requires `TURNSAFE_ALLOW_REMOTE=1` |
 | `TURNSAFE_PORT` | `20128` | |
 | `TURNSAFE_DATA_DIR` | `~/.turnsafe-proxy` | Session state; created `0700`, file `0600` |
+| `TURNSAFE_LOG_LEVEL` | `info` | `silent`, `error`, `info` (actions only) or `debug` (every request) |
 
 ### Limiting behaviour
 
@@ -336,6 +338,77 @@ All numeric values are range-checked at startup; an invalid value stops the proc
 - **Duplicate charges?** Keep `TURNSAFE_TRANSIENT_RETRIES=0`.
 
 ---
+
+## Seeing what TurnSafe is doing
+
+Two ways to see the current turn count and every time the proxy intervened.
+
+### 1. Live log lines
+
+TurnSafe writes one line to **stderr** whenever it acts. Nothing is logged for a request it did not modify.
+
+```text
+2026-12-04T01:43:47.542Z INFO {"message":"folded older turns","session":"34655f39","providerTurnsBefore":400,"providerTurnsKept":80,"archivedItems":640}
+2026-12-04T01:44:12.101Z INFO {"message":"rotated session key","session":"34655f39","from":"34655f39","to":"e7ebff87","requestNumber":96}
+```
+
+| Field | Meaning |
+|---|---|
+| `session` | Short hash of the conversation id — stable per conversation, never the raw id |
+| `providerTurnsBefore` | How many billable turns the provider would have counted |
+| `providerTurnsKept` | How many were sent after folding |
+| `archivedItems` | Conversation items moved into the user-role archive |
+| `from` / `to` | Session-key rotation (old → new identifier) |
+| `requestNumber` | Request count in that session when rotation happened |
+
+Level is set with `TURNSAFE_LOG_LEVEL`:
+
+| Level | Shows |
+|---|---|
+| `silent` | Nothing |
+| `error` | Provider errors passed through |
+| `info` (default) | Actions only — folds and rotations |
+| `debug` | Every request with its turn count and `rotationsLeft` |
+
+### 2. `GET /stats` — current state as JSON
+
+```sh
+curl -s http://127.0.0.1:20128/stats \
+  -H "Authorization: Bearer $TURNSAFE_API_KEY" | jq
+```
+
+```json
+{
+  "config": { "keepTurns": 80, "rotateAfterRequests": 95, "upstream": "https://api.xingchiapi.com" },
+  "totals": { "requests": 2, "rotations": 0, "folds": 1, "recoveries": 0, "errors": 0 },
+  "sessions": [{
+    "id": "34655f39",
+    "requests": 2,
+    "folds": 1,
+    "rotations": 0,
+    "lastProviderTurns": 80,
+    "lastTurnsBeforeFold": 400,
+    "lastKeptTurns": 80,
+    "lastArchivedItems": 640,
+    "lastAction": "fold",
+    "count": 2
+  }],
+  "recentEvents": [
+    { "at": "2026-12-04T01:43:47.542Z", "action": "fold", "session": "34655f39",
+      "providerTurnsBefore": 400, "kept": 80, "archivedItems": 640, "reason": "proactive" }
+  ]
+}
+```
+
+Read it like this:
+
+- **`lastProviderTurns`** — the current turn count the provider sees. Compare against 100.
+- **`count`** — requests made in this session; rotation fires at `rotateAfterRequests` (95).
+- **`rotationsLeft`** in `debug` logs — requests remaining before the next rotation.
+- **`lastAction`** — the most recent intervention (`fold` or `rotate`), or `null` if none yet.
+- **`recentEvents`** — last 50 interventions, newest first, including `reason`: `proactive` (threshold crossed) or `reactive` (provider returned a limit error).
+
+`/stats` requires the local proxy key. Counters are **in memory only** — restarting the proxy resets them. Session identifiers are hashed; raw state stays in the state file.
 
 ## Troubleshooting
 

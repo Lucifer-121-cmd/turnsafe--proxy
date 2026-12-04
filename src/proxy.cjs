@@ -6,14 +6,8 @@ const { pipeline } = require('node:stream/promises');
 const { Readable } = require('node:stream');
 const crypto = require('node:crypto');
 const { loadConfig } = require('./config.cjs');
-const {
-  SessionAdapter,
-  readRequestKey,
-  synthesizeSessionKey,
-  applySessionKey,
-  foldExcessModelTurns,
-  foldExcessUserTurns,
-} = require('./session-adapter.cjs');
+const { SessionAdapter, readRequestKey, synthesizeSessionKey, applySessionKey, foldExcessModelTurns, foldExcessUserTurns, providerTurnCount, getTurnList } = require('./session-adapter.cjs');
+const { createLogger, SessionStats, fingerprint } = require('./observability.cjs');
 
 const ALLOWED_POST_PATHS = new Set(['/v1/responses', '/v1/chat/completions']);
 const ALLOWED_GET_PATHS = new Set(['/v1/models']);
@@ -226,7 +220,7 @@ function replay(original, chunks, terminated) {
   })());
 }
 
-function applyRecovery(kind, errorText, state, config) {
+function applyRecovery(kind, errorText, state, config, onAction = () => {}) {
   if (kind === 'turn' && state.sessionRetries < config.maxSessionRetries) {
     const cap = reportedTurnCap(errorText);
     // Each retry folds harder: keep fewer native turns. Refold from the
@@ -240,6 +234,12 @@ function applyRecovery(kind, errorText, state, config) {
     const keep = Math.max(0, ladder[Math.min(step, ladder.length - 1)]);
     const folded = foldExcessModelTurns(state.originalBody, keep, config.modelFoldChunk);
     if (folded.folded > 0) {
+      onAction('fold', {
+        before: folded.total,
+        kept: folded.providerTurns,
+        archivedItems: folded.folded,
+        reason: 'reactive',
+      });
       return {
         workingBody: applySessionKey(folded.body, state.originalKey, state.session.bodyKey),
         session: state.session,
@@ -259,6 +259,11 @@ function applyRecovery(kind, errorText, state, config) {
   if (kind === 'session' && state.sessionRetries < config.maxSessionRetries && state.session.tracked) {
     const newKey = state.adapter.rotate(state.session);
     if (newKey) {
+      onAction('rotate', {
+        from: fingerprint(state.session.bodyKey),
+        to: fingerprint(newKey),
+        count: state.session.count,
+      });
       return {
         workingBody: applySessionKey(state.workingBody, state.session.bodyKey, newKey),
         session: { ...state.session, bodyKey: newKey, epoch: state.session.epoch + 1 },
@@ -287,6 +292,8 @@ function createProxy(config = loadConfig()) {
     modelFoldChunk: config.modelFoldChunk,
     identity: config.upstream.origin,
   });
+  const log = createLogger(config.logLevel || 'info');
+  const stats = new SessionStats();
 
   return http.createServer(async (req, res) => {
     const abort = new AbortController();
@@ -297,6 +304,21 @@ function createProxy(config = loadConfig()) {
 
     try {
       if (req.method === 'GET' && req.url === '/health') return json(res, 200, { ok: true, name: 'TurnSafe Proxy' });
+      const reqUrl = new URL(req.url, 'http://127.0.0.1');
+      if (req.method === 'GET' && reqUrl.pathname === '/stats') {
+        if (!equalSecret(presentedLocalKey(req.headers), config.token)) {
+          return json(res, 401, { error: { message: 'Invalid local proxy key' } });
+        }
+        return json(res, 200, {
+          config: {
+            keepTurns: config.keepTurns,
+            rotateAfterRequests: config.rotateAfterRequests,
+            maxSessionRetries: config.maxSessionRetries,
+            upstream: config.upstream.origin,
+          },
+          ...stats.snapshot(),
+        });
+      }
       if (!equalSecret(presentedLocalKey(req.headers), config.token)) return json(res, 401, { error: { message: 'Invalid local proxy key' } });
       const url = new URL(req.url, 'http://127.0.0.1');
       if (!ALLOWED_PATHS.has(url.pathname) || url.search) return json(res, 404, { error: { message: 'Unsupported proxy endpoint' } });
@@ -326,10 +348,44 @@ function createProxy(config = loadConfig()) {
       }
 
       const originalKey = readRequestKey(originalBody, req.headers) || synthesizeSessionKey(originalBody);
+      const sessionId = fingerprint(originalKey);
       let session = adapter.prepare(originalKey);
+      // prepare() rotates proactively once the request counter reaches the
+      // threshold; a changed active key with a non-zero epoch is that action.
+      if (session.tracked && session.epoch > 0 && session.bodyKey !== originalKey) {
+        stats.rotation(sessionId, {
+          from: fingerprint(originalKey),
+          to: fingerprint(session.bodyKey),
+          count: session.count,
+          reason: 'proactive',
+        });
+        log.info('rotated session key', {
+          session: sessionId,
+          from: fingerprint(originalKey),
+          to: fingerprint(session.bodyKey),
+          requestNumber: session.count,
+          reason: 'proactive',
+        });
+      }
+      const turnsBefore = providerTurnCount(getTurnList(originalBody));
       let workingBody = applySessionKey(originalBody, originalKey, session.bodyKey);
-      workingBody = adapter.fold(workingBody).body;
+      const folded = adapter.fold(workingBody);
+      workingBody = folded.body;
+      if (folded.folded > 0) {
+        stats.fold(sessionId, { before: turnsBefore, kept: folded.providerTurns, archivedItems: folded.folded, reason: 'proactive' });
+        log.info('folded older turns', {
+          session: sessionId, providerTurnsBefore: turnsBefore, providerTurnsKept: folded.providerTurns, archivedItems: folded.folded,
+        });
+      }
       if (config.maxUserTurns > 0) workingBody = adapter.foldUsers(workingBody).body;
+      const turnsSent = providerTurnCount(getTurnList(workingBody));
+      stats.request(sessionId, { providerTurns: turnsSent, epoch: session.epoch, count: session.count });
+      log.debug('request', {
+        session: sessionId,
+        providerTurns: turnsSent,
+        requestNumber: session.count,
+        rotationsLeft: Math.max(0, config.rotateAfterRequests - (session.count || 0)),
+      });
       let sessionRetries = 0;
       let transientRetries = 0;
       let attempts = 0;
@@ -373,7 +429,16 @@ function createProxy(config = loadConfig()) {
             await pipeline(peek.response, res, { signal: abort.signal });
             return;
           }
-          const handled = applyRecovery(classifyError(400, peek.errorText), peek.errorText, state, config);
+          const handled = applyRecovery(classifyError(400, peek.errorText), peek.errorText, state, config, (action, detail) => {
+            stats.recovery(sessionId, { kind: action, attempt: sessionRetries + 1 });
+            if (action === 'rotate') {
+              stats.rotation(sessionId, detail);
+              log.info('rotated session key', { session: sessionId, ...detail });
+            } else {
+              stats.fold(sessionId, detail);
+              log.info('folded older turns', { session: sessionId, ...detail });
+            }
+          });
           if (handled) {
             response.destroy();
             workingBody = handled.workingBody;
@@ -390,7 +455,16 @@ function createProxy(config = loadConfig()) {
 
         const errorBody = await collectSmallBody(response, config.maxErrorBytes);
         const errorText = errorBody.toString('utf8');
-        const handled = applyRecovery(classifyError(status, errorText), errorText, state, config);
+        const handled = applyRecovery(classifyError(status, errorText), errorText, state, config, (action, detail) => {
+          stats.recovery(sessionId, { kind: action, attempt: sessionRetries + 1 });
+          if (action === 'rotate') {
+            stats.rotation(sessionId, detail);
+            log.info('rotated session key', { session: sessionId, ...detail });
+          } else {
+            stats.fold(sessionId, detail);
+            log.info('folded older turns', { session: sessionId, ...detail });
+          }
+        });
         if (handled) {
           workingBody = handled.workingBody;
           session = handled.session;
@@ -402,6 +476,8 @@ function createProxy(config = loadConfig()) {
           await delay(Math.min(1000 * 2 ** (transientRetries - 1), 5000), abort.signal);
           continue;
         }
+        stats.error(sessionId, { status });
+        log.error('provider error passed through', { session: sessionId, status, body: errorText.slice(0, 200) });
         res.writeHead(status, responseHeaders(response));
         res.end(errorBody);
         return;

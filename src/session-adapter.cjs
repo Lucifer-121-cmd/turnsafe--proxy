@@ -36,6 +36,12 @@ function getTurnField(body) {
   return Array.isArray(body?.input) ? 'input' : Array.isArray(body?.messages) ? 'messages' : null;
 }
 
+// The conversation list of a request, or [] when the body has no history array.
+function getTurnList(body) {
+  const field = getTurnField(body);
+  return field ? body[field] : [];
+}
+
 // A plain string item is a user message in the Responses API.
 function isUserItem(item) {
   if (typeof item === 'string') return true;
@@ -359,7 +365,7 @@ class SessionAdapter {
     entry.updatedAt = Date.now();
     this.sessions.set(storeKey, entry);
     this.save();
-    return { tracked: true, storeKey, originalKey: key, bodyKey: entry.activeKey, epoch: entry.epoch };
+    return { tracked: true, storeKey, originalKey: key, bodyKey: entry.activeKey, epoch: entry.epoch, count: entry.count };
   }
 
   rotate(ctx) {
@@ -417,6 +423,7 @@ module.exports = {
   foldExcessModelTurns,
   foldExcessUserTurns,
   countModelTurns,
+  getTurnList,
   providerTurnCount,
   synthesizeSessionKey,
   readRequestKey,

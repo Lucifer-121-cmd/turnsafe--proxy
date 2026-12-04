@@ -49,6 +49,11 @@ function loadConfig() {
   // clients that send nothing recognisable. Set them to the client you are
   // actually using — disguising an unsupported integration is between you and
   // your provider.
+  const logLevel = String(process.env.TURNSAFE_LOG_LEVEL || 'info').toLowerCase();
+  if (!['silent', 'error', 'info', 'debug'].includes(logLevel)) {
+    throw new Error('TURNSAFE_LOG_LEVEL must be one of: silent, error, info, debug');
+  }
+
   const clientUserAgent = process.env.TURNSAFE_CLIENT_UA || '';
   const clientOriginator = process.env.TURNSAFE_CLIENT_ORIGINATOR || '';
   if (clientUserAgent.length > 512 || clientOriginator.length > 128) {
@@ -57,6 +62,7 @@ function loadConfig() {
 
   return Object.freeze({
     host, port: boundedInt('TURNSAFE_PORT', 20128, 1, 65535), token, upstreamApiKey, upstream, dataDir,
+    logLevel,
     clientUserAgent,
     clientOriginator,
     stateFile: path.join(dataDir, 'session-state.json'),

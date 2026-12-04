@@ -31,7 +31,7 @@
     "live": "node scripts/live-provider-test.cjs",
     "turnlimit": "node scripts/turn-limit-test.cjs",
     "test": "node scripts/run-tests.cjs",
-    "check": "node --check src/config.cjs && node --check src/session-adapter.cjs && node --check src/proxy.cjs && node --check src/admin-gate.cjs && node --check src/bundle-gate.cjs && node --check scripts/verify-deployment.cjs && node --check scripts/live-provider-test.cjs && node --check scripts/turn-limit-test.cjs && node --check scripts/generate-route-policy.cjs && node --check scripts/run-tests.cjs && node --check scripts/doctor.cjs",
+    "check": "node --check src/config.cjs && node --check src/session-adapter.cjs && node --check src/proxy.cjs && node --check src/admin-gate.cjs && node --check src/bundle-gate.cjs && node --check scripts/verify-deployment.cjs && node --check scripts/live-provider-test.cjs && node --check scripts/turn-limit-test.cjs && node --check scripts/generate-route-policy.cjs && node --check scripts/run-tests.cjs && node --check scripts/doctor.cjs && node --check src/observability.cjs",
     "doctor": "node scripts/doctor.cjs"
   }
 }
