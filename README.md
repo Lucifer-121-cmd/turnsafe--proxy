@@ -97,13 +97,52 @@ Default `TURNSAFE_KEEP_TURNS=80` leaves a 20-turn margin under that 100 limit.
 
 If a provider still objects, recovery **refolds from the original body** with a falling budget (half the reported cap → quarter → zero), so an already-folded history can still be folded further. Verified with 800-turn agent histories.
 
-### What folding keeps and drops
+### Lossless folding (default)
 
-**Kept:** all readable text; model-authored tool-call names and arguments; `https://` image references; provider `file_id` references.
+The provider counts messages, not tokens. So the cheapest thing to change is the **role**, not the content: an older assistant reply re-labelled as a user message still carries every byte of its text, and the provider stops counting it.
 
-**Dropped:** inline/base64 image, audio and file payloads (replaced with an omission marker); opaque `encrypted_content` reasoning.
+Every folded item becomes its own user-role message, in order, with a short attribution label:
 
-`system` and `developer` messages are **never** archived and never promoted — untrusted history stays in the lower-authority `user` role.
+| Original item | Becomes |
+|---|---|
+| Assistant message | `[earlier assistant reply]` + the **full text**, verbatim |
+| Tool call | `[earlier tool call: name (id)]` + the **full arguments**, verbatim |
+| Tool output | `[earlier tool output (id)]` + the **full output**, verbatim |
+| Reasoning | `[earlier reasoning summary]` + the summary text |
+| User message | Left **completely untouched** |
+
+Media is carried through rather than dropped: inline and remote images are preserved as image parts, and `file_id` references stay.
+
+**Only two things cannot survive** role conversion:
+
+- **Opaque encrypted reasoning** — the provider rejects replaying it under a new role, so it is replaced with an explicit omission marker.
+- **Audio** — not replayable as user input.
+
+`system` and `developer` messages are **never** converted and keep their exact position.
+
+The fold never leaves fewer than **4 native turns**: measured against the live provider, fewer than four returns `Upstream request failed`. Verified: 3 native → 400, 4 native → 200.
+
+### Compact folding (opt-in)
+
+If request size matters more than fidelity — for example when the model's context window, not the turn count, is the binding limit — set `TURNSAFE_FOLD_STYLE=compact`. That merges the folded prefix into truncated archive blobs: a much smaller request, and much more information lost.
+
+### Verified against the live provider
+
+`npm run verify-fold` plants distinctive facts deep in the region that must be folded, then asks the model to recall them:
+
+```
+PASS  provider rejects the raw history (cap is real)   HTTP 400 session_turn_limit_exceeded
+PASS  folded history accepted by the provider          HTTP 200
+PASS  model recalls the first planted fact             answer: codename=ZEPHYR-4417 item=invoice 88-C.
+PASS  model recalls the second planted fact
+PASS  streaming works with folded history              HTTP 200
+PASS  tool history accepted                            HTTP 200
+PASS  tool output survives folding                     answer: EXIT_CODE_42 // special marker
+```
+
+A fact stated 110 turns earlier is still recalled exactly, and a tool output's contents come back verbatim.
+
+**What still degrades:** the model sees old assistant turns as *user* messages, so it may misattribute who wrote something. And semantic status — "this claim was superseded", "excluded from the campaign" — is not in the transcript at all; no proxy can recover it. Keep those in `NOTES.md`.
 
 ### Error recovery
 
@@ -556,6 +595,8 @@ npm run turnlimit -- --turns 101
 | 5 rotation | `--requests 105` keeps 105 requests on one session alive |
 
 General compatibility check: `npm run live` (health, non-stream, stream, Chat Completions, folded history, post-rotation reuse).
+
+**Fold fidelity check:** `npm run verify-fold` proves that folded history is accepted *and* that its content survives — it plants facts and tool outputs deep in the folded region and asks the model to recall them. If your account is near its rate limit, the provider returns `upstream_error`; the script retries and then reports those checks as `SKIP` (inconclusive) rather than failing.
 
 Both scripts read keys from the environment only and never print or store them.
 

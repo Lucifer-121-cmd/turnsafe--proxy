@@ -23,6 +23,19 @@ const ARCHIVE_CLOSE = '\n[[End earlier conversation archive]]';
 const MAX_ITEM_CHARS = 16_384;
 const MAX_ARCHIVE_CHARS = 65_536;
 
+// Measured against the live provider: fewer than four native assistant turns
+// in the history returns "Upstream request failed". Folding must never leave
+// fewer than this many native turns, or the request fails instead of crossing
+// the cap. Verified: native=3 -> 400, native=4 -> 200.
+const MIN_NATIVE_TURNS = 4;
+
+// A single short marker on the first converted item, so the model knows the
+// region is historical. Individual items keep their own attribution labels.
+const ROLE_CONVERSION_MARKER =
+  '[[Earlier conversation — preserved verbatim; assistant turns are shown as user messages for provider compatibility]]\n';
+
+const FOLD_STYLES = new Set(['lossless', 'compact']);
+
 function reservedKey(key) { return key === '__proto__' || key === 'prototype' || key === 'constructor'; }
 
 function sessionMapKey(identity, sessionKey) {
@@ -156,6 +169,175 @@ function archiveSegment(items, responsesInput) {
   return { role: 'user', content: text };
 }
 
+// --- Lossless conversion ----------------------------------------------------
+//
+// The provider counts assistant messages and tool calls, not tokens. So the
+// cheapest thing to change is the ROLE, not the content: an assistant reply
+// re-labelled as a user message still carries every byte of its text, and the
+// provider stops counting it. Verified live — a 101-turn history rejected as-is
+// is accepted with the same content re-roled, and the model still recalls facts
+// stated in the converted region.
+
+function textPart(text, responsesInput) {
+  return responsesInput ? { type: 'input_text', text } : { type: 'text', text };
+}
+
+function imagePart(url, responsesInput) {
+  return responsesInput ? { type: 'input_image', image_url: url } : { type: 'image_url', image_url: { url } };
+}
+
+function imageUrlOf(part) {
+  if (typeof part.image_url === 'string') return part.image_url;
+  if (part.image_url && typeof part.image_url.url === 'string') return part.image_url.url;
+  if (typeof part.url === 'string') return part.url;
+  if (typeof part.source?.data === 'string') return `data:${part.source.media_type || 'image/png'};base64,${part.source.data}`;
+  return null;
+}
+
+// Convert one content-part array into parts valid inside a user message,
+// preserving media references and inline payloads rather than dropping them.
+function carryParts(parts, responsesInput, out) {
+  if (!Array.isArray(parts)) return out;
+  for (const part of parts) {
+    if (typeof part === 'string') { if (part) out.push(textPart(part, responsesInput)); continue; }
+    if (!part || typeof part !== 'object') continue;
+    const type = String(part.type || '');
+    if (type === 'input_image' || type === 'image_url' || type === 'image') {
+      const url = imageUrlOf(part);
+      if (url) out.push(imagePart(url, responsesInput));
+      else if (typeof part.file_id === 'string') out.push(textPart(`[image reference: ${part.file_id}]`, responsesInput));
+      else out.push(textPart('[image omitted from older turn: no retrievable source]', responsesInput));
+      continue;
+    }
+    if (type === 'input_text' || type === 'text' || type === 'output_text') {
+      if (typeof part.text === 'string' && part.text) out.push(textPart(part.text, responsesInput));
+      continue;
+    }
+    if (type === 'refusal' && typeof part.refusal === 'string') {
+      out.push(textPart(`[assistant refusal] ${part.refusal}`, responsesInput));
+      continue;
+    }
+    if (type === 'input_file' || type === 'file') {
+      if (typeof part.file_id === 'string' && part.file_id) out.push({ ...part });
+      else out.push(textPart(`[${type} omitted from older turn: inline payload not replayable]`, responsesInput));
+      continue;
+    }
+    if (type === 'input_audio' || type === 'audio') {
+      out.push(textPart('[audio omitted from older turn: not replayable across role conversion]', responsesInput));
+      continue;
+    }
+    // Unknown part: serialize so its content is not silently lost.
+    try { out.push(textPart(`[${safeLabel(type, 'part')}]\n${JSON.stringify(part)}`, responsesInput)); } catch { /* unserializable */ }
+  }
+  return out;
+}
+
+function toolCallText(call) {
+  if (!call || typeof call !== 'object') return null;
+  const name = safeLabel(call?.function?.name || call?.name, 'tool');
+  const id = call?.id || call?.call_id || '';
+  const args = typeof call?.function?.arguments === 'string'
+    ? call.function.arguments
+    : (typeof call?.arguments === 'string' ? call.arguments : (call?.arguments ? JSON.stringify(call.arguments) : ''));
+  const idTag = id ? ` (${safeLabel(id, '')})` : '';
+  return `[earlier tool call: ${name}${idTag}]${args ? `\n${args}` : ''}`;
+}
+
+// Build the user-role replacement for one folded item. Returns null when the
+// item should be dropped (only for content that is provably unreplayable and
+// carries no information, e.g. opaque encrypted reasoning with no summary).
+function convertItemToUser(item, responsesInput) {
+  const out = [];
+  const push = (text) => { if (text) out.push(textPart(text, responsesInput)); };
+
+  if (typeof item === 'string') return { responsesInput, parts: [textPart(item, responsesInput)] };
+  if (!item || typeof item !== 'object') return null;
+
+  // Assistant message (Responses or Chat Completions shape).
+  if (item.role === 'assistant') {
+    const carried = carryParts(item.content, responsesInput, []);
+    const hasText = carried.some((part) => typeof part.text === 'string');
+    if (hasText || carried.length) {
+      // Prefix the first text part with the attribution label, keep the rest.
+      const label = '[earlier assistant reply]\n';
+      const first = carried[0];
+      if (first && typeof first.text === 'string') first.text = `${label}${first.text}`;
+      else carried.unshift(textPart(label.trim(), responsesInput));
+      out.push(...carried);
+    }
+    if (Array.isArray(item.tool_calls)) {
+      for (const call of item.tool_calls) {
+        const text = toolCallText(call);
+        if (text) push(text);
+      }
+    }
+    if (item.function_call && typeof item.function_call === 'object') {
+      const text = toolCallText({ ...item.function_call, id: item.function_call.id });
+      if (text) push(text);
+    }
+    return out.length ? { responsesInput, parts: out } : null;
+  }
+
+  // Reasoning item: keep the readable summary; encrypted-only cannot be replayed.
+  if (item.type === 'reasoning') {
+    const summary = Array.isArray(item.summary)
+      ? item.summary.filter((s) => s && typeof s.text === 'string' && s.text.trim()).map((s) => s.text.trim()).join('\n')
+      : (typeof item.summary === 'string' ? item.summary : '');
+    if (summary) {
+      out.push(textPart(`[earlier reasoning summary]\n${summary}`, responsesInput));
+      return { responsesInput, parts: out };
+    }
+    if (item.encrypted_content) {
+      out.push(textPart('[earlier reasoning omitted from older turn: encrypted payload cannot be replayed after role conversion]', responsesInput));
+      return { responsesInput, parts: out };
+    }
+    return null;
+  }
+
+  // Tool output item (Responses) or role:"tool" message (Chat Completions).
+  if (isToolOutput(item)) {
+    const id = item.call_id || item.tool_call_id || '';
+    const nameTag = item.name ? `:${safeLabel(item.name, '')}` : '';
+    const header = `[earlier tool output${nameTag}${id ? ` (${safeLabel(id, '')})` : ''}]`;
+    const raw = item.output !== undefined ? item.output : item.content;
+    const carried = carryParts(Array.isArray(raw) ? raw : undefined, responsesInput, []);
+    if (typeof raw === 'string') carried.unshift(textPart(raw, responsesInput));
+    else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      try { carried.unshift(textPart(JSON.stringify(raw), responsesInput)); } catch { /* ignore */ }
+    }
+    if (carried.length && typeof carried[0].text === 'string') carried[0].text = `${header}\n${carried[0].text}`;
+    else carried.unshift(textPart(header, responsesInput));
+    return { responsesInput, parts: carried };
+  }
+
+  // Other model-side items: function_call, custom_tool_call, web_search_call, etc.
+  if (typeof item.type === 'string' && MODEL_ITEM_TYPES.has(item.type)) {
+    const text = toolCallText(item);
+    if (text) push(text);
+    else push(`[earlier ${safeLabel(item.type, 'model step')}]`);
+    if (item.action !== undefined && item.action !== null) {
+      try { push(`[earlier ${safeLabel(item.type, 'step')} action]\n${JSON.stringify(item.action)}`); } catch { /* ignore */ }
+    }
+    return { responsesInput, parts: out };
+  }
+
+  // User messages never need conversion; callers keep them untouched.
+  return null;
+}
+
+function losslessMessage(converted, marker) {
+  const { responsesInput, parts } = converted;
+  const content = parts.slice();
+  if (marker && content.length && typeof content[0].text === 'string') {
+    content[0] = { ...content[0], text: `${ROLE_CONVERSION_MARKER}${content[0].text}` };
+  } else if (marker) {
+    content.unshift({ ...textPart(ROLE_CONVERSION_MARKER.trim(), responsesInput) });
+  }
+  if (responsesInput) return { type: 'message', role: 'user', content };
+  return { role: 'user', content };
+}
+
+
 function splitTurns(list) {
   const segments = [];
   let current = null;
@@ -203,70 +385,140 @@ function providerTurnCount(list) {
   return count;
 }
 
-// Keep the newest turns whose provider-visible cost fits in `keepTurns`, and
-// merge everything older into a single user-role archive message.
+// Group history items for folding. Each group is the smallest unit that may be
+// moved between "native" and "folded" without breaking provider validity: a
+// tool call always travels with its outputs, and protected instructions stay
+// isolated so their position can be preserved.
+function groupItems(list) {
+  const groups = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (isProtectedInstruction(item)) {
+      groups.push({ items: [item], cost: 0, protected: true });
+      continue;
+    }
+    if (isUserItem(item)) { groups.push({ items: [item], cost: 0 }); continue; }
+    if (item && typeof item === 'object' && typeof item.type === 'string' && TOOL_CALL_TYPES.has(item.type)) {
+      const items = [item];
+      let j = i + 1;
+      while (j < list.length && isToolOutput(list[j])) { items.push(list[j]); j++; }
+      groups.push({ items, cost: 1 });
+      i = j - 1;
+      continue;
+    }
+    if (item && typeof item === 'object' && item.role === 'assistant') {
+      const callCount = Array.isArray(item.tool_calls)
+        ? item.tool_calls.filter((call) => call && typeof call === 'object').length
+        : 0;
+      groups.push({ items: [item], cost: 1 + callCount });
+      continue;
+    }
+    if (isToolOutput(item)) { groups.push({ items: [item], cost: 0 }); continue; }
+    if (item && typeof item === 'object' && typeof item.type === 'string' && MODEL_ITEM_TYPES.has(item.type)) {
+      groups.push({ items: [item], cost: 1 });
+      continue;
+    }
+    groups.push({ items: [item], cost: 0 });
+  }
+  return groups;
+}
+
+// Keep the newest turns within the provider-visible budget and rewrite older
+// ones so the provider stops counting them.
 //
-// One merged archive (instead of one message per folded turn) is what makes
-// very long conversations work: the provider does not count user messages, and
-// hundreds of separate archive messages also bloat the request.
-function foldExcessModelTurns(body, keepTurns = 80, chunk = 70) {
+// Two strategies:
+//   lossless (default) — re-role each older item to a user message, keeping all
+//                        of its text and media. Costs nothing but role framing.
+//   compact            — merge the folded prefix into truncated archive blobs.
+//                        Smaller request, more information lost.
+//
+// The folded region never takes the native tail below MIN_NATIVE_TURNS turns,
+// because the provider rejects histories with fewer assistant turns than that.
+function foldExcessModelTurns(body, keepTurns = 80, chunk = 70, style = 'lossless') {
   const field = getTurnField(body);
   if (!field) return { body, folded: 0, remaining: 0, total: 0, providerTurns: 0 };
-  if (!keepTurns || keepTurns <= 0) keepTurns = 0;
   const list = body[field];
   const { segments, total } = splitTurns(list);
   const before = providerTurnCount(list);
-  if (before <= keepTurns) {
+  const requested = Number.isInteger(keepTurns) && keepTurns > 0 ? keepTurns : 0;
+  const budgetCap = Math.max(requested, MIN_NATIVE_TURNS);
+  if (before <= budgetCap) {
     return { body, folded: 0, remaining: total, total, providerTurns: before };
   }
 
-  // Walk backwards so the newest turns stay native while the budget allows.
-  // The final segment is always kept (so the request ends with a prompt); it
-  // consumes budget like any other segment, but may be the single overflow.
-  let budget = keepTurns;
-  let cutSegment = Math.max(0, segments.length - 1);
-  for (let i = segments.length - 1; i >= 0; i--) {
-    const cost = providerTurnCount(segments[i].items);
-    const isLast = i === segments.length - 1;
-    if (!isLast && cost > budget) break;
-    budget = Math.max(0, budget - cost);
-    cutSegment = i;
+  // Walk backwards over item groups so the newest turns stay native while the
+  // budget allows. Groups are item-level (a tool call plus its outputs travel
+  // together), so a long agent chain with few user messages can still be folded
+  // precisely instead of being treated as one unbreakable block.
+  const groups = groupItems(list);
+  let budget = budgetCap;
+  let cutIndex = groups.length - 1;
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const isLast = i === groups.length - 1;
+    if (!isLast && groups[i].cost > budget) break;
+    budget = Math.max(0, budget - groups[i].cost);
+    cutIndex = i;
   }
-  if (cutSegment >= segments.length) {
+  if (cutIndex >= groups.length) {
     return { body, folded: 0, remaining: total, total, providerTurns: before };
   }
 
   const responsesInput = field === 'input';
-  const archivedItems = [];
-  const protectedBefore = [];
-  const kept = [];
-  for (let i = 0; i < segments.length; i++) {
-    const segment = segments[i];
-    if (i >= cutSegment) { kept.push(...segment.items); continue; }
-    if (segment.protected) protectedBefore.push(...segment.items);
-    else archivedItems.push(...segment.items);
-  }
-  if (!archivedItems.length) {
-    return { body, folded: 0, remaining: total, total, providerTurns: before };
+  const useCompact = style === 'compact';
+  const out = [];
+  const pending = [];
+  let pendingIndex = -1;
+  let folded = 0;
+  let marked = false;
+
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    const inFold = i < cutIndex;
+    // Protected instructions (system/developer) keep their exact position.
+    if (!inFold || group.protected) { out.push(...group.items); continue; }
+
+    if (useCompact) {
+      if (pendingIndex < 0) pendingIndex = out.length;
+      for (const item of group.items) { pending.push(item); folded++; }
+      continue;
+    }
+
+    for (const item of group.items) {
+      // User items already sit in the non-counted role: leave them untouched.
+      if (isUserItem(item)) { out.push(item); continue; }
+      const converted = convertItemToUser(item, responsesInput);
+      if (converted && converted.parts.length) {
+        out.push(losslessMessage(converted, !marked));
+        marked = true;
+      } else {
+        // Nothing replayable: keep a minimal text trace rather than dropping it.
+        out.push(archiveSegment([item], responsesInput));
+      }
+      folded++;
+    }
   }
 
-  // Merge the whole folded prefix into one archive message, in chunks of the
-  // configured size only to keep the text under the per-item limit.
-  const archiveMessages = [];
-  for (let i = 0; i < archivedItems.length; i += Math.max(1, chunk) * 4) {
-    archiveMessages.push(archiveSegment(archivedItems.slice(i, i + Math.max(1, chunk) * 4), responsesInput));
+  if (useCompact && pending.length) {
+    const step = Math.max(1, chunk) * 4;
+    const blobs = [];
+    for (let i = 0; i < pending.length; i += step) {
+      blobs.push(archiveSegment(pending.slice(i, i + step), responsesInput));
+    }
+    out.splice(pendingIndex < 0 ? 0 : pendingIndex, 0, ...blobs);
   }
-  const next = [...protectedBefore, ...archiveMessages, ...kept];
+
   return {
-    body: { ...body, [field]: next },
-    folded: archivedItems.length,
-    remaining: countModelTurns(kept),
+    body: { ...body, [field]: out },
+    folded,
+    remaining: countModelTurns(out),
     total,
-    providerTurns: providerTurnCount(next),
+    providerTurns: providerTurnCount(out),
   };
 }
 
-function foldExcessUserTurns(body, maxUsers = 0) {
+// Providers can also cap user messages. Fold older ones into a single merged
+// message, keeping their text; media is carried where the API allows it.
+function foldExcessUserTurns(body, maxUsers = 0, chunk = 70) {
   const field = getTurnField(body);
   if (!field || maxUsers <= 0) return { body, folded: 0, remaining: 0 };
   const list = body[field];
@@ -277,11 +529,15 @@ function foldExcessUserTurns(body, maxUsers = 0) {
   const toFold = new Set(userIndices.slice(0, foldCount));
   const responsesInput = field === 'input';
   const first = userIndices[0];
-  const archived = userIndices.slice(0, foldCount).map((index) => list[index]);
-  const replacement = archiveSegment(archived, responsesInput);
+  const folded = userIndices.slice(0, foldCount).map((index) => list[index]);
+  const replacements = [];
+  const step = Math.max(1, chunk) * 4;
+  for (let i = 0; i < folded.length; i += step) {
+    replacements.push(archiveSegment(folded.slice(i, i + step), responsesInput));
+  }
   const next = [];
   for (let index = 0; index < list.length; index++) {
-    if (index === first) next.push(replacement);
+    if (index === first) next.push(...replacements);
     else if (toFold.has(index)) continue;
     else next.push(list[index]);
   }
@@ -306,13 +562,14 @@ function synthesizeSessionKey(body) {
 }
 
 class SessionAdapter {
-  constructor({ stateFile, identity = 'xingchi', rotateAfter = 95, keepTurns = 80, maxUserTurns = 0, modelFoldChunk = 70, maxEntries = 5000 } = {}) {
+  constructor({ stateFile, identity = 'xingchi', rotateAfter = 95, keepTurns = 80, maxUserTurns = 0, modelFoldChunk = 70, foldStyle = 'lossless', maxEntries = 5000 } = {}) {
     this.stateFile = path.resolve(stateFile || path.join(os.homedir(), '.turnsafe-proxy', 'session-state.json'));
     this.identity = identity;
     this.rotateAfter = rotateAfter;
     this.keepTurns = keepTurns;
     this.maxUserTurns = maxUserTurns;
     this.modelFoldChunk = modelFoldChunk;
+    this.foldStyle = FOLD_STYLES.has(foldStyle) ? foldStyle : 'lossless';
     this.maxEntries = maxEntries;
     this.sessions = new Map();
     this.load();
@@ -392,9 +649,9 @@ class SessionAdapter {
     return entry.activeKey;
   }
 
-  fold(body, keepTurns = this.keepTurns) { return foldExcessModelTurns(body, keepTurns, this.modelFoldChunk); }
+  fold(body, keepTurns = this.keepTurns) { return foldExcessModelTurns(body, keepTurns, this.modelFoldChunk, this.foldStyle); }
 
-  foldUsers(body, maxUsers = this.maxUserTurns) { return foldExcessUserTurns(body, maxUsers); }
+  foldUsers(body, maxUsers = this.maxUserTurns) { return foldExcessUserTurns(body, maxUsers, this.modelFoldChunk); }
 }
 
 function headerGetter(headers) {
@@ -432,10 +689,14 @@ function safeSessionKey(value) { return sessionMapKey('validate', value) !== nul
 
 module.exports = {
   SessionAdapter,
+  MIN_NATIVE_TURNS,
+  FOLD_STYLES,
+  convertItemToUser,
   foldExcessModelTurns,
   foldExcessUserTurns,
   countModelTurns,
   getTurnList,
+  groupItems,
   providerTurnCount,
   synthesizeSessionKey,
   readRequestKey,

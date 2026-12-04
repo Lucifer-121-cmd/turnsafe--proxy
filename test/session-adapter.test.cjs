@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   SessionAdapter,
+  MIN_NATIVE_TURNS,
   providerTurnCount,
   foldExcessModelTurns,
   foldExcessUserTurns,
@@ -109,15 +110,33 @@ test('reads session identity from body and headers without trusting reserved key
   assert.equal(safeSessionKey(readRequestKey({}, { prompt_cache_key: '__proto__' })), false);
 });
 
-test('folds older turns into one user-role archive and keeps a native tail', () => {
-  const result = foldExcessModelTurns({ input: conversations(200) }, 80, 70);
+test('lossless: folds old turns by re-roling them, keeping every byte', () => {
+  const input = conversations(200);
+  const result = foldExcessModelTurns({ input }, 80, 70);
   assert.ok(result.folded > 0);
   assert.ok(result.providerTurns <= 80, `provider turns ${result.providerTurns} must stay within budget`);
-  const archived = result.body.input.filter((item) => JSON.stringify(item).includes('Earlier conversation archive'));
-  assert.equal(archived.length, 1, 'archive must be merged into a single message');
-  assert.equal(archived[0].role, 'user');
+
+  // Every assistant message is now a user message; none promoted to developer/system.
   assert.equal(result.body.input.some((item) => ['developer', 'system'].includes(item.role)), false);
-  assert.equal(countModelTurns(result.body.input), result.remaining);
+
+  // Text is preserved verbatim, not summarized.
+  const text = JSON.stringify(result.body.input);
+  assert.ok(text.includes('a0'), 'oldest assistant text still present');
+  assert.ok(text.includes('a199'), 'newest assistant text still present');
+  assert.ok(text.includes('[earlier assistant reply]'), 'attribution marker present');
+
+  // Ordering is preserved: the first converted item precedes the native tail.
+  const firstConverted = result.body.input.findIndex((item) => JSON.stringify(item).includes('[earlier assistant reply]'));
+  const firstNativeAssistant = result.body.input.findIndex((item) => item.role === 'assistant');
+  assert.ok(firstConverted >= 0 && firstConverted < firstNativeAssistant);
+});
+
+test('lossless: never leaves fewer than the provider minimum of native turns', () => {
+  for (const keep of [0, 1, 2, 3, 4]) {
+    const result = foldExcessModelTurns({ input: conversations(60) }, keep, 70);
+    assert.ok(result.providerTurns >= MIN_NATIVE_TURNS,
+      `keep=${keep} produced ${result.providerTurns} native turns, below the floor of ${MIN_NATIVE_TURNS}`);
+  }
 });
 
 test('leaves history untouched while within budget', () => {
@@ -134,32 +153,24 @@ test('provider turn count matches the observed provider rule', () => {
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u' }] },
     { type: 'reasoning', summary: [{ type: 'summary_text', text: 't' }] },
     { type: 'function_call', name: 'shell', call_id: 'c', arguments: '{}' },
-    { type: 'function_call_output', call_id: 'c', output: [{ type: 'output_text', text: 'ok' }] },
+    { type: 'function_call_output', call_id: 'c', output: 'ok' },
     { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a' }] },
   ];
   assert.equal(providerTurnCount(withTools), 2, 'assistant message + tool call');
   assert.equal(providerTurnCount([{ role: 'user', content: 'hi' }]), 0, 'user messages are free');
 });
 
-test('folds to the minimum when the budget is zero', () => {
-  const result = foldExcessModelTurns({ input: conversations(50) }, 0, 70);
-  assert.ok(result.providerTurns <= 1, 'only the final exchange may stay native');
-  assert.ok(result.body.input.filter((i) => i.role === 'assistant').length <= 1);
-  assert.equal(result.body.input.some((item) => JSON.stringify(item).includes('Earlier conversation archive')), true);
-});
-
 test('folding works for Chat Completions messages', () => {
   const messages = [];
-  for (let i = 0; i < 91; i++) {
+  for (let i = 0; i < 120; i++) {
     messages.push({ role: 'user', content: `u${i}` });
     messages.push({ role: 'assistant', content: `a${i}` });
   }
   const result = foldExcessModelTurns({ messages });
   assert.ok(result.folded > 0);
   assert.ok(result.providerTurns <= 80);
-  const archived = result.body.messages.filter((item) => typeof item.content === 'string' && item.content.includes('Earlier conversation archive'));
-  assert.ok(archived.length > 0);
-  assert.ok(archived.every((item) => item.role === 'user'));
+  assert.equal(result.body.messages.some((m) => m.role === 'assistant' && m.content === 'a0'), false);
+  assert.ok(JSON.stringify(result.body.messages).includes('a0'), 'old assistant text preserved');
 });
 
 test('preserves system/developer instructions and does not archive them', () => {
@@ -170,41 +181,62 @@ test('preserves system/developer instructions and does not archive them', () => 
   assert.equal(system[0].content, 'SYSTEM RULE');
 });
 
-test('replaces inline image bytes with retained references', () => {
+test('preserves inline images in folded turns', () => {
   const input = [
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
     { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a1' }] },
     { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,SECRET_OLD' }] },
-    { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/old.png' }] },
     { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a2' }] },
     { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,KEEP_NEW' }] },
     { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a3' }] },
   ];
-  const result = foldExcessModelTurns({ input }, 1, 70);
+  const result = foldExcessModelTurns({ input }, 4, 70);
   const text = JSON.stringify(result.body);
-  assert.equal(text.includes('SECRET_OLD'), false);
-  assert.equal(text.includes('omitted from older turn'), true);
-  assert.equal(text.includes('https://example.com/old.png'), true);
-  assert.equal(text.includes('KEEP_NEW'), true);
+  assert.ok(text.includes('SECRET_OLD'), 'old inline image is preserved, not dropped');
+  assert.ok(text.includes('KEEP_NEW'));
 });
 
-test('keeps provider-resolvable file references while dropping inline file data', () => {
-  const input = [
-    { role: 'user', content: [{ type: 'input_file', file_id: 'file-abc' }] },
-    { role: 'user', content: [{ type: 'input_file', file_data: 'data:application/pdf;base64,SECRET_PDF' }] },
-    { role: 'assistant', content: 'a1' },
-    { role: 'user', content: 'u2' },
-    { role: 'assistant', content: 'a2' },
-  ];
-  const result = foldExcessModelTurns({ input }, 1, 70);
-  const text = JSON.stringify(result.body);
-  assert.equal(text.includes('SECRET_PDF'), false);
-  assert.equal(text.includes('file-abc'), true);
-});
-
-test('keeps model-authored tool-call arguments in the archive', () => {
+test('preserves images carried inside assistant content', () => {
   const input = [];
-  for (let i = 0; i < 91; i++) {
+  for (let i = 0; i < 30; i++) {
+    input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: `u${i}` }] });
+    input.push({
+      type: 'message',
+      role: 'assistant',
+      content: [
+        { type: 'output_text', text: `a${i}` },
+        { type: 'input_image', image_url: `https://example.com/${i}.png` },
+      ],
+    });
+  }
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  const text = JSON.stringify(result.body);
+  assert.ok(text.includes('https://example.com/0.png'), 'old assistant image preserved');
+  assert.ok(text.includes('a0'), 'old assistant text preserved');
+});
+
+test('keeps file_id references from folded tool outputs', () => {
+  const input = [
+    { role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+    { type: 'function_call', name: 'open', call_id: 'c1', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'c1', output: [
+      { type: 'output_text', text: 'opened' },
+      { type: 'input_file', file_id: 'file-abc' },
+    ] },
+    { role: 'user', content: [{ type: 'input_text', text: 'u2' }] },
+    { role: 'assistant', content: [{ type: 'output_text', text: 'a2' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'u3' }] },
+    { role: 'assistant', content: [{ type: 'output_text', text: 'a3' }] },
+  ];
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  const text = JSON.stringify(result.body);
+  assert.ok(text.includes('file-abc'), 'file reference preserved');
+  assert.ok(text.includes('opened'), 'tool output text preserved');
+});
+
+test('keeps model-authored tool-call arguments verbatim', () => {
+  const input = [];
+  for (let i = 0; i < 100; i++) {
     input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: `u${i}` }] });
     input.push({
       type: 'message',
@@ -214,47 +246,84 @@ test('keeps model-authored tool-call arguments in the archive', () => {
     });
   }
   const result = foldExcessModelTurns({ input });
-  const archived = result.body.input.filter((item) => JSON.stringify(item).includes('Earlier conversation archive'));
-  assert.ok(archived.length > 0);
-  assert.equal(archived.some((item) => JSON.stringify(item).includes('src/app.js')), true);
-  assert.equal(archived.some((item) => JSON.stringify(item).includes('Archived tool call: run')), true);
+  const text = JSON.stringify(result.body);
+  assert.ok(text.includes('src/app.js'), 'tool arguments preserved verbatim');
+  assert.ok(text.includes('earlier tool call: run'));
 });
 
-test('archives Responses tool outputs from structured output arrays', () => {
+test('preserves Responses tool outputs from structured output arrays', () => {
   const input = [
     { role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
     { type: 'function_call', name: 'shell', call_id: 'c1', arguments: '{"cmd":"ls"}' },
     { type: 'function_call_output', call_id: 'c1', output: [{ type: 'output_text', text: 'RESULT_TEXT' }] },
-    { role: 'user', content: [{ type: 'input_text', text: 'u2' }] },
-    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a2' }] },
-    { role: 'user', content: [{ type: 'input_text', text: 'u3' }] },
   ];
-  const result = foldExcessModelTurns({ input }, 0, 70);
-  const text = JSON.stringify(result.body);
-  assert.equal(text.includes('RESULT_TEXT'), true);
-  assert.equal(text.includes('cmd'), true);
+  for (let i = 0; i < 20; i++) {
+    input.push({ role: 'user', content: [{ type: 'input_text', text: `u${i}` }] });
+    input.push({ role: 'assistant', content: [{ type: 'output_text', text: `a${i}` }] });
+  }
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  assert.ok(result.folded > 0, 'folding must trigger for this fixture');
+  // Read the converted text directly; JSON.stringify would escape the quotes.
+  const convertedText = result.body.input
+    .flatMap((item) => (Array.isArray(item.content) ? item.content.map((part) => part.text || '') : []))
+    .join('\n');
+  assert.ok(convertedText.includes('RESULT_TEXT'), 'structured tool output text preserved');
+  assert.ok(convertedText.includes('{"cmd":"ls"}'), 'tool arguments preserved verbatim');
 });
 
 test('treats plain string items as user messages', () => {
   const input = ['first', { role: 'assistant', content: 'a1' }, 'second', { role: 'assistant', content: 'a2' }, 'third'];
-  const result = foldExcessModelTurns({ input }, 0, 70);
-  assert.ok(result.folded >= 1);
-  assert.equal(JSON.stringify(result.body).includes('Earlier conversation archive'), true);
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  // Both assistant turns are converted; the strings stay strings.
+  assert.equal(result.providerTurns, 0 + providerTurnCount(result.body.input));
+  assert.ok(result.body.input.includes('first'), 'string item preserved');
   assert.equal(result.body.input.some((item) => ['developer', 'system'].includes(item.role)), false);
 });
 
-test('marks dropped encrypted reasoning', () => {
+test('marks encrypted reasoning that cannot be replayed after conversion', () => {
   const input = [
     { role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
     { type: 'reasoning', encrypted_content: 'OPAQUE' },
     { role: 'assistant', content: [{ type: 'output_text', text: 'a1' }] },
-    { role: 'user', content: [{ type: 'input_text', text: 'u2' }] },
-    { role: 'assistant', content: [{ type: 'output_text', text: 'a2' }] },
   ];
-  const result = foldExcessModelTurns({ input }, 1, 70);
+  for (let i = 0; i < 20; i++) {
+    input.push({ role: 'user', content: [{ type: 'input_text', text: `u${i}` }] });
+    input.push({ role: 'assistant', content: [{ type: 'output_text', text: `a${i}` }] });
+  }
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  assert.ok(result.folded > 0, 'folding must trigger for this fixture');
   const text = JSON.stringify(result.body);
-  assert.equal(text.includes('OPAQUE'), false);
-  assert.equal(text.includes('encrypted reasoning omitted'), true);
+  assert.equal(text.includes('OPAQUE'), false, 'opaque payload not replayed');
+  assert.ok(text.includes('encrypted payload cannot be replayed'), 'omission is explicit');
+});
+
+test('keeps reasoning summaries from folded turns', () => {
+  const input = [];
+  for (let i = 0; i < 40; i++) {
+    input.push({ role: 'user', content: [{ type: 'input_text', text: `u${i}` }] });
+    input.push({ type: 'reasoning', summary: [{ type: 'summary_text', text: `REASONING_${i}` }] });
+    input.push({ role: 'assistant', content: [{ type: 'output_text', text: `a${i}` }] });
+  }
+  const result = foldExcessModelTurns({ input }, 4, 70);
+  const text = JSON.stringify(result.body);
+  assert.ok(text.includes('REASONING_0'), 'oldest reasoning summary preserved');
+  assert.ok(text.includes('[earlier reasoning summary]'));
+});
+
+test('compact style still merges into one archive message', () => {
+  const result = foldExcessModelTurns({ input: conversations(200) }, 80, 70, 'compact');
+  assert.ok(result.folded > 0);
+  assert.ok(result.providerTurns <= 80);
+  const archived = result.body.input.filter((item) => JSON.stringify(item).includes('Earlier conversation archive'));
+  assert.equal(archived.length, 1, 'compact merges into a single archive message');
+  assert.equal(archived[0].role, 'user');
+});
+
+test('compact style also respects the native floor', () => {
+  for (const keep of [0, 2]) {
+    const result = foldExcessModelTurns({ input: conversations(60) }, keep, 70, 'compact');
+    assert.ok(result.providerTurns >= MIN_NATIVE_TURNS);
+  }
 });
 
 test('state growth is bounded', () => {

@@ -6,7 +6,7 @@ const { pipeline } = require('node:stream/promises');
 const { Readable } = require('node:stream');
 const crypto = require('node:crypto');
 const { loadConfig } = require('./config.cjs');
-const { SessionAdapter, readRequestKey, synthesizeSessionKey, applySessionKey, foldExcessModelTurns, foldExcessUserTurns, providerTurnCount, getTurnList } = require('./session-adapter.cjs');
+const { SessionAdapter, MIN_NATIVE_TURNS, readRequestKey, synthesizeSessionKey, applySessionKey, foldExcessModelTurns, foldExcessUserTurns, providerTurnCount, getTurnList } = require('./session-adapter.cjs');
 const { createLogger, SessionStats, fingerprint } = require('./observability.cjs');
 
 const ALLOWED_POST_PATHS = new Set(['/v1/responses', '/v1/chat/completions']);
@@ -166,6 +166,15 @@ function classifyError(status, text) {
   return null;
 }
 
+// The provider returns 400 {"type":"upstream_error"} when its own upstream
+// fails. The request was not served, so a bounded retry is safe — and without
+// it a single hiccup aborts a long request. 5xx is treated the same way.
+function isTransientUpstream(status, text) {
+  if (status >= 500) return true;
+  if (status === 400 && /upstream_error/i.test(text)) return true;
+  return false;
+}
+
 async function collectSmallBody(response, limit) {
   const chunks = [];
   let size = 0;
@@ -226,13 +235,16 @@ function applyRecovery(kind, errorText, state, config, onAction = () => {}) {
     // Each retry folds harder: keep fewer native turns. Refold from the
     // ORIGINAL body so an already-folded history can still be folded further.
     const step = state.sessionRetries;
+    const capValue = cap || 100;
+    // Never drop below MIN_NATIVE_TURNS: the provider rejects histories with
+    // fewer native assistant turns, so folding to 0 fails instead of recovering.
     const ladder = [
-      Math.min(config.keepTurns, Math.floor((cap || 100) / 2)),
-      Math.floor((cap || 100) / 4),
-      0,
+      Math.max(MIN_NATIVE_TURNS, Math.min(config.keepTurns || MIN_NATIVE_TURNS, Math.floor(capValue / 2))),
+      Math.max(MIN_NATIVE_TURNS, Math.floor(capValue / 4)),
+      MIN_NATIVE_TURNS,
     ];
-    const keep = Math.max(0, ladder[Math.min(step, ladder.length - 1)]);
-    const folded = foldExcessModelTurns(state.originalBody, keep, config.modelFoldChunk);
+    const keep = ladder[Math.min(step, ladder.length - 1)];
+    const folded = foldExcessModelTurns(state.originalBody, keep, config.modelFoldChunk, config.foldStyle);
     if (folded.folded > 0) {
       onAction('fold', {
         before: folded.total,
@@ -290,6 +302,7 @@ function createProxy(config = loadConfig()) {
     keepTurns: config.keepTurns,
     maxUserTurns: config.maxUserTurns,
     modelFoldChunk: config.modelFoldChunk,
+    foldStyle: config.foldStyle,
     identity: config.upstream.origin,
   });
   const log = createLogger(config.logLevel || 'info');
@@ -483,7 +496,7 @@ function createProxy(config = loadConfig()) {
           sessionRetries = handled.sessionRetries;
           continue;
         }
-        if (status >= 500 && transientRetries < config.maxTransientRetries) {
+        if (isTransientUpstream(status, errorText) && transientRetries < config.maxTransientRetries) {
           transientRetries++;
           await delay(Math.min(1000 * 2 ** (transientRetries - 1), 5000), abort.signal);
           continue;

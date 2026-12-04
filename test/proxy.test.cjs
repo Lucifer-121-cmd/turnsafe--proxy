@@ -166,8 +166,55 @@ test('folds history after a recognized model-turn limit', async (t) => {
   assert.equal(response.status, 200);
   assert.equal(seen.length, 2);
   const folded = JSON.stringify(seen[1]);
-  assert.equal(folded.includes('Earlier conversation archive'), true);
+  // Lossless fold: old assistant turns become user messages carrying their text.
+  assert.equal(folded.includes('[earlier assistant reply]'), true);
+  assert.equal(folded.includes('a0'), true, 'oldest assistant text preserved');
+  assert.ok(seen[1].input.filter((item) => item.role === 'assistant').length < 12, 'native turns reduced');
   assert.equal(seen[1].input.some((item) => ['developer', 'system'].includes(item.role)), false);
+});
+
+test('retries a transient upstream_error before giving up', async (t) => {
+  let calls = 0;
+  const { proxyPort } = await startPair(t, (req, res) => {
+    calls++;
+    req.resume();
+    if (calls === 1) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Upstream request failed', type: 'upstream_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  }, { maxTransientRetries: 2 });
+  const response = await post(proxyPort, '/v1/responses', { model: 'test', input: [] });
+  assert.equal(response.status, 200);
+  assert.equal(calls, 2, 'one transient failure should be retried once');
+});
+
+test('does not retry when transient retries are disabled', async (t) => {
+  let calls = 0;
+  const { proxyPort } = await startPair(t, (req, res) => {
+    calls++;
+    req.resume();
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Upstream request failed', type: 'upstream_error' } }));
+  }, { maxTransientRetries: 0 });
+  const response = await post(proxyPort, '/v1/responses', { model: 'test', input: [] });
+  assert.equal(response.status, 400);
+  assert.equal(calls, 1);
+});
+
+test('does not retry a genuine bad-request error', async (t) => {
+  let calls = 0;
+  const { proxyPort } = await startPair(t, (req, res) => {
+    calls++;
+    req.resume();
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'invalid_parameter', message: 'bad param' } }));
+  }, { maxTransientRetries: 2 });
+  const response = await post(proxyPort, '/v1/responses', { model: 'test', input: [] });
+  assert.equal(response.status, 400);
+  assert.equal(calls, 1, 'a real 400 must not be retried');
 });
 
 test('passes through non-limit errors untouched', async (t) => {

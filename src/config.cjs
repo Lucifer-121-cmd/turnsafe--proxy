@@ -54,6 +54,11 @@ function loadConfig() {
     throw new Error('TURNSAFE_LOG_LEVEL must be one of: silent, error, info, debug');
   }
 
+  const foldStyle = String(process.env.TURNSAFE_FOLD_STYLE || 'lossless').toLowerCase();
+  if (!['lossless', 'compact'].includes(foldStyle)) {
+    throw new Error('TURNSAFE_FOLD_STYLE must be "lossless" or "compact"');
+  }
+
   const clientUserAgent = process.env.TURNSAFE_CLIENT_UA || '';
   const clientOriginator = process.env.TURNSAFE_CLIENT_ORIGINATOR || '';
   if (clientUserAgent.length > 512 || clientOriginator.length > 128) {
@@ -73,9 +78,10 @@ function loadConfig() {
     keepTurns: boundedInt('TURNSAFE_KEEP_TURNS', 80, 0, 99),
     maxUserTurns: boundedInt('TURNSAFE_MAX_USER_TURNS', 0, 0, 99),
     modelFoldChunk: boundedInt('TURNSAFE_MODEL_FOLD_CHUNK', 70, 1, 98),
+    foldStyle,
     rotateAfterRequests: boundedInt('TURNSAFE_ROTATE_AFTER', 95, 1, 100000),
     maxSessionRetries: boundedInt('TURNSAFE_SESSION_RETRIES', 2, 0, 3),
-    maxTransientRetries: boundedInt('TURNSAFE_TRANSIENT_RETRIES', 0, 0, 2),
+    maxTransientRetries: boundedInt('TURNSAFE_TRANSIENT_RETRIES', 2, 0, 3),
     connectTimeoutMs: boundedInt('TURNSAFE_CONNECT_TIMEOUT_MS', 10_000, 100, 60_000),
     headersTimeoutMs: boundedInt('TURNSAFE_HEADERS_TIMEOUT_MS', 240_000, 1000, 900_000),
     idleTimeoutMs: boundedInt('TURNSAFE_IDLE_TIMEOUT_MS', 120_000, 1000, 900_000),

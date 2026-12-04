@@ -86,7 +86,8 @@ test('defaults bind to loopback and create a private data directory', (t) => {
   assert.equal(config.upstream.origin, 'https://api.xingchiapi.com');
   if (process.platform !== 'win32') assert.equal(fs.statSync(dataDir).mode & 0o777, 0o700);
   assert.equal(config.stateFile, path.join(dataDir, 'session-state.json'));
-  assert.equal(config.maxTransientRetries, 0);
+  assert.equal(config.maxTransientRetries, 2);
+  assert.equal(config.foldStyle, 'lossless');
 });
 
 test('rejects credential-bearing upstream URLs', (t) => {
