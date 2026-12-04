@@ -387,6 +387,10 @@ curl -s http://127.0.0.1:20128/stats \
     "folds": 1,
     "rotations": 0,
     "lastProviderTurns": 80,
+    "maxProviderTurns": 400,
+    "turnsAtLastRotation": 210,
+    "lastPayloadItems": 802,
+    "hasPreviousResponseId": false,
     "lastTurnsBeforeFold": 400,
     "lastKeptTurns": 80,
     "lastArchivedItems": 640,
@@ -402,11 +406,15 @@ curl -s http://127.0.0.1:20128/stats \
 
 Read it like this:
 
-- **`lastProviderTurns`** — the current turn count the provider sees. Compare against 100.
-- **`count`** — requests made in this session; rotation fires at `rotateAfterRequests` (95).
-- **`rotationsLeft`** in `debug` logs — requests remaining before the next rotation.
+- **`maxProviderTurns`** — the **highest** turn count seen. This is the one to watch: it is how close you are to folding (`keepTurns`). Unlike `lastProviderTurns` it cannot be masked by a small trailing request.
+- **`lastProviderTurns`** — the turn count of only the most recent request. Background calls (titles, summaries, auxiliary prompts) carry little history and will make this dip. Not a reliable measure of conversation size.
+- **`count`** — requests in this session; rotation fires at `rotateAfterRequests`. Shared with background traffic, so it runs ahead of the conversation itself.
+- **`turnsAtLastRotation`** — how many turns the conversation had when the last rotation happened.
+- **`lastPayloadItems`** / **`hasPreviousResponseId`** — payload shape. `hasPreviousResponseId: true` means the client sends an incremental request rather than full history; TurnSafe forwards that field untouched, so history-based folding has nothing to act on for those requests.
 - **`lastAction`** — the most recent intervention (`fold` or `rotate`), or `null` if none yet.
 - **`recentEvents`** — last 50 interventions, newest first, including `reason`: `proactive` (threshold crossed) or `reactive` (provider returned a limit error).
+
+Rule of thumb: **watch `maxProviderTurns` for folding, and ignore `count` unless you care about rotation timing** (rotation is free — new session identifier, full history still sent).
 
 `/stats` requires the local proxy key. Counters are **in memory only** — restarting the proxy resets them. Session identifiers are hashed; raw state stays in the state file.
 

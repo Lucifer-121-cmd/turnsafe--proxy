@@ -53,6 +53,10 @@ class SessionStats {
         errors: 0,
         lastRequestAt: null,
         lastProviderTurns: null,
+        maxProviderTurns: 0,
+        turnsAtLastRotation: null,
+        lastPayloadItems: null,
+        hasPreviousResponseId: false,
         lastTurnsBeforeFold: null,
         lastKeptTurns: null,
         lastArchivedItems: null,
@@ -74,24 +78,34 @@ class SessionStats {
     if (this.events.length > this.maxEvents) this.events.splice(0, this.events.length - this.maxEvents);
   }
 
-  request(id, { providerTurns, epoch, count }) {
+  // `lastProviderTurns` describes only the most recent request. Background or
+  // auxiliary calls (titles, summaries) carry little history and would mask the
+  // real conversation size, so `maxProviderTurns` records the high-water mark —
+  // the number that actually predicts when folding will fire.
+  request(id, { providerTurns, epoch, count, payloadItems, hasPreviousResponseId }) {
     const entry = this.#entry(id);
     entry.requests++;
     entry.lastRequestAt = new Date().toISOString();
     entry.lastProviderTurns = providerTurns;
+    if (Number.isInteger(providerTurns) && providerTurns > (entry.maxProviderTurns || 0)) {
+      entry.maxProviderTurns = providerTurns;
+    }
+    if (Number.isInteger(payloadItems)) entry.lastPayloadItems = payloadItems;
+    if (typeof hasPreviousResponseId === 'boolean') entry.hasPreviousResponseId = hasPreviousResponseId;
     entry.epoch = epoch;
     entry.count = count;
     this.totals.requests++;
     return entry;
   }
 
-  rotation(id, { from, to, count }) {
+  rotation(id, { from, to, count, turnsAtRotation }) {
     const entry = this.#entry(id);
     entry.rotations++;
     entry.lastAction = 'rotate';
     entry.lastRotationAt = new Date().toISOString();
+    if (Number.isInteger(turnsAtRotation)) entry.turnsAtLastRotation = turnsAtRotation;
     this.totals.rotations++;
-    this.#event({ action: 'rotate', session: id, atRequest: count, from, to });
+    this.#event({ action: 'rotate', session: id, atRequest: count, turnsAtRotation, from, to });
   }
 
   fold(id, { before, kept, archivedItems, reason }) {

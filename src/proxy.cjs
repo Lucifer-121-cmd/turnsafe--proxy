@@ -357,6 +357,7 @@ function createProxy(config = loadConfig()) {
           from: fingerprint(originalKey),
           to: fingerprint(session.bodyKey),
           count: session.count,
+          turnsAtRotation: providerTurnCount(getTurnList(originalBody)),
           reason: 'proactive',
         });
         log.info('rotated session key', {
@@ -379,12 +380,22 @@ function createProxy(config = loadConfig()) {
       }
       if (config.maxUserTurns > 0) workingBody = adapter.foldUsers(workingBody).body;
       const turnsSent = providerTurnCount(getTurnList(workingBody));
-      stats.request(sessionId, { providerTurns: turnsSent, epoch: session.epoch, count: session.count });
+      const payloadItems = getTurnList(originalBody).length;
+      const hasPreviousResponseId = typeof originalBody.previous_response_id === 'string' && originalBody.previous_response_id.length > 0;
+      stats.request(sessionId, {
+        providerTurns: turnsSent,
+        epoch: session.epoch,
+        count: session.count,
+        payloadItems,
+        hasPreviousResponseId,
+      });
       log.debug('request', {
         session: sessionId,
         providerTurns: turnsSent,
         requestNumber: session.count,
         rotationsLeft: Math.max(0, config.rotateAfterRequests - (session.count || 0)),
+        payloadItems,
+        hasPreviousResponseId,
       });
       let sessionRetries = 0;
       let transientRetries = 0;

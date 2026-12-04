@@ -119,6 +119,66 @@ test('stats track turns, folds and rotations', async (t) => {
   assert.ok(body.recentEvents.some((event) => event.action === 'rotate'));
 });
 
+test('maxProviderTurns keeps the high-water mark despite small later requests', async (t) => {
+  const { proxyPort } = await start(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+
+  // A large conversation, then a tiny background-style request.
+  await post(proxyPort, { model: 'm', prompt_cache_key: 'busy', input: conversations(8) });
+  await post(proxyPort, { model: 'm', prompt_cache_key: 'busy', input: [{ role: 'user', content: 'title this chat' }] });
+
+  const body = await (await stats(proxyPort)).json();
+  const session = body.sessions[0];
+
+  assert.equal(session.maxProviderTurns, 8, 'peak turn count must survive a small trailing request');
+  assert.equal(session.lastProviderTurns, 0, 'the small request itself carried no history');
+  assert.ok(session.maxProviderTurns > session.lastProviderTurns);
+});
+
+test('records payload shape so incremental clients are distinguishable', async (t) => {
+  const { proxyPort } = await start(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+
+  await post(proxyPort, { model: 'm', prompt_cache_key: 'shape-full', input: conversations(3) });
+  await post(proxyPort, { model: 'm', prompt_cache_key: 'shape-inc', input: [{ role: 'user', content: 'hi' }], previous_response_id: 'resp_123' });
+
+  const body = await (await stats(proxyPort)).json();
+  const full = body.sessions.find((s) => s.id === fingerprint('shape-full'));
+  const incremental = body.sessions.find((s) => s.id === fingerprint('shape-inc'));
+
+  assert.equal(full.hasPreviousResponseId, false);
+  assert.equal(full.lastPayloadItems, 6);
+  assert.equal(incremental.hasPreviousResponseId, true);
+  assert.equal(incremental.lastPayloadItems, 1);
+});
+
+test('records the turn count at the moment of rotation', async (t) => {
+  const { proxyPort } = await start(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+
+  await post(proxyPort, { model: 'm', prompt_cache_key: 'rot', input: conversations(2) });
+  await post(proxyPort, { model: 'm', prompt_cache_key: 'rot', input: conversations(2) });
+  await post(proxyPort, { model: 'm', prompt_cache_key: 'rot', input: conversations(2) });
+
+  const body = await (await stats(proxyPort)).json();
+  const session = body.sessions[0];
+  assert.ok(session.rotations >= 1);
+  assert.ok(Number.isInteger(session.turnsAtLastRotation));
+  assert.ok(session.turnsAtLastRotation >= 0);
+  const event = body.recentEvents.find((e) => e.action === 'rotate');
+  assert.ok(event, 'rotation event recorded');
+  assert.ok(Number.isInteger(event.turnsAtRotation));
+});
+
 test('stats require the local key', async (t) => {
   const { proxyPort } = await start(t, (req, res) => res.end('{}'));
   assert.equal((await fetch(`http://127.0.0.1:${proxyPort}/stats`)).status, 401);
