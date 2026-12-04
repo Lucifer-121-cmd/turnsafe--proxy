@@ -6,7 +6,7 @@ A loopback-first OpenAI-compatible inference proxy that keeps long coding sessio
 
 - [Quick start](#quick-start)
 - [How it works](#how-it-works)
-- [Connect a client](#connect-a-client)
+- [Connect a client](#connect-a-client) — cc-switch/Claude Code, Codex, OpenAI-compatible
 - [Configuration](#configuration)
 - [Troubleshooting](#troubleshooting)
 - [Testing](#testing)
@@ -121,7 +121,53 @@ Recovery attempts are bounded (`TURNSAFE_SESSION_RETRIES`, default 2) plus a har
 
 TurnSafe listens on `http://127.0.0.1:20128`. Point your client's **OpenAI-compatible base URL** at `http://127.0.0.1:20128/v1` and use your `TURNSAFE_API_KEY` as the API key.
 
-### Codex CLI
+### cc-switch (Claude Code)
+
+If you use [cc-switch](https://github.com/zuoliangyu/cc-switch-web) to manage providers for Claude Code, TurnSafe slots in as one provider entry.
+
+**Verified chain:**
+
+```text
+Claude Code  ──Anthropic /v1/messages──▶  cc-switch  ──Responses /v1/responses──▶  TurnSafe  ──▶  provider
+```
+
+cc-switch converts Anthropic format to the Responses API (its "Claude → Codex 路由" mode). TurnSafe receives plain Responses requests, which is exactly what it handles best — so **no extra configuration is needed on the TurnSafe side**.
+
+This routing is not optional: many multi-provider gateways **reject Anthropic-format dispatch entirely**:
+
+```json
+{"error":{"message":"This group does not allow /v1/messages dispatch","type":"permission_error"}}
+```
+
+That 403 means Claude Code cannot reach such a provider directly. cc-switch does the conversion, and TurnSafe handles the turn limit.
+
+**Setup**
+
+1. Start TurnSafe (see [Quick start](#quick-start)).
+2. In cc-switch, add a **new provider**:
+
+   | Field | Value |
+   |---|---|
+   | Name | `Xingchi (TurnSafe)` |
+   | Base URL | `http://127.0.0.1:20128/v1` |
+   | API key | your `TURNSAFE_API_KEY` (not the provider key) |
+   | Model | your Xingchi model, e.g. `gpt-6.1-sol` |
+   | Routing / format | **Claude → Codex (Responses)** |
+
+3. Switch to that provider in cc-switch as usual. Other providers stay direct.
+
+**Verified with Claude-Code-shaped traffic** (system `instructions`, tool definitions, reasoning summaries, tool calls and tool outputs):
+
+| Tool turns in history | Provider turns | Result |
+|---:|---:|---|
+| 10 | 20 | ✅ 200 |
+| 60 | 120 | ✅ 200 (would be rejected without TurnSafe) |
+| 200 | 400 | ✅ 200 |
+| streaming | — | ✅ SSE passthrough |
+
+TurnSafe approves the local key as `Authorization: Bearer …`, which is what cc-switch and Claude Code send, and forwards Claude Code's `user-agent` so the provider's client filter accepts the request.
+
+### Codex CLI (direct, no conversion needed)
 
 `~/.codex/config.toml`:
 
@@ -250,6 +296,9 @@ Your client is not sending `TURNSAFE_API_KEY`. Check the API key field in your c
 
 **`client_not_allowed` (403) from the provider**
 Your client is not recognised as a coding client. See [Provider client filtering](#provider-client-filtering).
+
+**`This group does not allow /v1/messages dispatch` (403)**
+Your provider rejects Anthropic-format requests. Claude Code cannot reach it directly — route Claude Code through cc-switch in **Claude → Codex (Responses)** mode, then through TurnSafe. See [cc-switch](#cc-switch-claude-code).
 
 **`chat_completions_disabled` (400)**
 Your provider disabled Chat Completions. Set your client to the **Responses** API.
